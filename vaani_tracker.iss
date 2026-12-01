@@ -28,6 +28,10 @@ PrivilegesRequired=lowest
 ArchitecturesInstallIn64BitMode=x64compatible
 SetupLogging=yes
 Uninstallable=yes
+#ifdef SignEnabled
+SignTool=vaanisign
+SignedUninstaller=yes
+#endif
 
 ; Running application detection (coordinates with SingleInstanceLock)
 AppMutex=Local\VaaniDesktopTrackerRunning
