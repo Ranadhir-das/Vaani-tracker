@@ -3,7 +3,7 @@
 import logging
 import threading
 import time
-from typing import Optional, Callable
+from typing import Any, Optional, Callable
 
 from ..client.api import VaaniApiClient
 from ..client.auth import DeviceAuthManager
@@ -26,6 +26,7 @@ class BackgroundSyncer:
         auth_manager: DeviceAuthManager,
         state_machine: TrackingStateMachine,
         on_status_change: Optional[Callable[[], None]] = None,
+        aggregator: Optional[Any] = None,
     ):
         self.config = config
         self.api_client = api_client
@@ -33,6 +34,7 @@ class BackgroundSyncer:
         self.auth_manager = auth_manager
         self.state_machine = state_machine
         self.on_status_change = on_status_change
+        self.aggregator = aggregator
 
         self._running = False
         self._sync_worker_running = False
@@ -225,7 +227,13 @@ class BackgroundSyncer:
                         self.queue.mark_buckets_synced(list(valid_accepted), employee_id=emp_id)
                     unaccepted = [b.bucket_id for b in eligible_buckets if b.bucket_id not in valid_accepted]
                     if unaccepted:
-                        self.queue.mark_buckets_failed(unaccepted, "Partial batch acceptance by server", is_fatal=False, employee_id=emp_id)
+                        self.queue.mark_buckets_failed(
+                            unaccepted,
+                            "Partial batch acceptance by server",
+                            is_fatal=False,
+                            is_transient=True,
+                            employee_id=emp_id,
+                        )
                     if len(valid_accepted) == len(eligible_buckets):
                         logger.info(f"Successfully synced batch of {len(valid_accepted)} buckets to Vaani backend.")
                     else:
@@ -241,7 +249,13 @@ class BackgroundSyncer:
                         "without explicit accepted_bucket_ids. Marking entire batch failed for safe retry without positional slicing."
                     )
                     bucket_ids = [b.bucket_id for b in eligible_buckets]
-                    self.queue.mark_buckets_failed(bucket_ids, "Ambiguous server acknowledgement without bucket IDs", is_fatal=False, employee_id=emp_id)
+                    self.queue.mark_buckets_failed(
+                        bucket_ids,
+                        "Ambiguous server acknowledgement without bucket IDs",
+                        is_fatal=False,
+                        is_transient=True,
+                        employee_id=emp_id,
+                    )
                     self._consecutive_failures += 1
 
             elif result.is_duplicate:
@@ -252,7 +266,13 @@ class BackgroundSyncer:
                         self.queue.mark_buckets_synced(list(valid_accepted), employee_id=emp_id)
                     unaccepted = [b.bucket_id for b in eligible_buckets if b.bucket_id not in valid_accepted]
                     if unaccepted:
-                        self.queue.mark_buckets_failed(unaccepted, "Unconfirmed duplicate records", is_fatal=False, employee_id=emp_id)
+                        self.queue.mark_buckets_failed(
+                            unaccepted,
+                            "Unconfirmed duplicate records",
+                            is_fatal=False,
+                            is_transient=True,
+                            employee_id=emp_id,
+                        )
                 else:
                     bucket_ids = [b.bucket_id for b in eligible_buckets]
                     self.queue.mark_buckets_synced(bucket_ids, employee_id=emp_id)
@@ -260,12 +280,18 @@ class BackgroundSyncer:
                 self.state_machine.set_connected(True)
 
             elif result.http_status == 401 or result.is_revoked:
-                logger.warning("Device token revoked by server (HTTP 401). Unpairing device without deleting queue.")
+                logger.warning("Device token revoked by server (HTTP 401/revoked). Unpairing device without deleting queue.")
                 self.auth_manager.clear_credentials()
                 self.state_machine.update_shift_status(ShiftInfo())
                 self.state_machine.set_connected(False)
                 bucket_ids = [b.bucket_id for b in eligible_buckets]
-                self.queue.mark_buckets_failed(bucket_ids, "HTTP 401: Device token revoked or unauthorized", is_fatal=False, employee_id=emp_id)
+                self.queue.mark_buckets_failed(
+                    bucket_ids,
+                    "HTTP 401: Device token revoked or unauthorized",
+                    is_fatal=False,
+                    is_transient=True,
+                    employee_id=emp_id,
+                )
 
             elif result.http_status == 403 or result.is_ineligible:
                 logger.warning(f"Employee {emp_id} ineligible for desktop tracking (HTTP 403: {result.error_code}).")
@@ -273,25 +299,65 @@ class BackgroundSyncer:
                 self.state_machine.set_connected(False)
                 bucket_ids = [b.bucket_id for b in eligible_buckets]
                 err_detail = f"HTTP 403 ({result.error_code}): {result.error_message}"
-                self.queue.mark_buckets_failed(bucket_ids, err_detail, is_fatal=False, employee_id=emp_id)
+                self.queue.mark_buckets_failed(
+                    bucket_ids,
+                    err_detail,
+                    is_fatal=False,
+                    is_transient=True,
+                    employee_id=emp_id,
+                )
 
             elif result.http_status == 400:
-                self._consecutive_failures += 1
                 bucket_ids = [b.bucket_id for b in eligible_buckets]
                 err = result.error_message or "HTTP 400 Bad Request"
                 fatal_codes = {"INVALID_SHIFT", "PRIVACY_VIOLATION", "DEVICE_MISMATCH", "INVALID_FORMAT", "INVALID_PAYLOAD"}
                 is_fatal = (result.error_code in fatal_codes)
-                self.queue.mark_buckets_failed(bucket_ids, err, is_fatal=is_fatal, employee_id=emp_id)
-                if is_fatal:
-                    logger.error(f"Batch permanently rejected with fatal error ({result.error_code}). Moved to DEAD_LETTER.")
+
+                if is_fatal and len(eligible_buckets) > 1:
+                    # Isolate poison-pill bucket(s) via binary bisection so 1 rejected bucket
+                    # never dead-letters valid buckets in the same batch.
+                    logger.warning(
+                        f"Batch of {len(eligible_buckets)} rejected with HTTP 400 ({result.error_code}). "
+                        "Bisecting batch to isolate rejected record(s) and preserve valid activity."
+                    )
+                    synced_cnt, dead_cnt = self._bisect_fatal_batch(token, emp_id, eligible_buckets, fatal_codes)
+                    if synced_cnt > 0:
+                        self._consecutive_failures = 0
+                        self.state_machine.set_connected(True)
+                        result = SyncResult(
+                            success=True,
+                            synced_count=synced_cnt,
+                            failed_count=dead_cnt,
+                            http_status=200,
+                        )
+                        self._last_sync_result = result
+                    else:
+                        self._consecutive_failures += 1
                 else:
-                    logger.warning(f"Batch sync failed with HTTP 400: {err}")
+                    self._consecutive_failures += 1
+                    self.queue.mark_buckets_failed(
+                        bucket_ids,
+                        err,
+                        is_fatal=is_fatal,
+                        is_transient=not is_fatal,
+                        employee_id=emp_id,
+                    )
+                    if is_fatal:
+                        logger.error(f"Bucket permanently rejected with fatal error ({result.error_code}). Moved to DEAD_LETTER.")
+                    else:
+                        logger.warning(f"Batch sync failed with HTTP 400: {err}")
 
             else:
                 self._consecutive_failures += 1
                 bucket_ids = [b.bucket_id for b in eligible_buckets]
                 err = result.error_message or f"Sync failed with HTTP {result.http_status}"
-                self.queue.mark_buckets_failed(bucket_ids, err, is_fatal=False, employee_id=emp_id)
+                self.queue.mark_buckets_failed(
+                    bucket_ids,
+                    err,
+                    is_fatal=False,
+                    is_transient=True,
+                    employee_id=emp_id,
+                )
                 logger.warning(f"Batch sync failed (attempt {self._consecutive_failures}): {err}")
 
             if self.on_status_change:
@@ -301,6 +367,101 @@ class BackgroundSyncer:
                     pass
 
             return result
+
+    def _bisect_fatal_batch(
+        self,
+        token: str,
+        emp_id: Optional[int],
+        buckets: list,
+        fatal_codes: set,
+    ) -> tuple[int, int]:
+        """Recursively bisects a 400-rejected batch to sync valid buckets and dead-letter only invalid ones."""
+        synced_total = 0
+        dead_total = 0
+        mid = len(buckets) // 2
+        halves = [buckets[:mid], buckets[mid:]]
+
+        for chunk in halves:
+            if not chunk:
+                continue
+            chunk_ids = [b.bucket_id for b in chunk]
+            chunk_set = set(chunk_ids)
+
+            res = self.api_client.sync_buckets(
+                device_uuid=self.config.device_uuid,
+                token=token,
+                buckets=chunk,
+            )
+
+            if res.success or res.is_duplicate:
+                if res.accepted_bucket_ids:
+                    valid_acc = list(set(res.accepted_bucket_ids) & chunk_set)
+                    if valid_acc:
+                        self.queue.mark_buckets_synced(valid_acc, employee_id=emp_id)
+                        synced_total += len(valid_acc)
+                    unacc = [bid for bid in chunk_ids if bid not in valid_acc]
+                    if unacc:
+                        self.queue.mark_buckets_failed(
+                            unacc,
+                            "Partial batch acceptance during isolation",
+                            is_fatal=False,
+                            is_transient=True,
+                            employee_id=emp_id,
+                        )
+                else:
+                    self.queue.mark_buckets_synced(chunk_ids, employee_id=emp_id)
+                    synced_total += len(chunk_ids)
+            elif res.http_status == 400 and res.error_code in fatal_codes:
+                if len(chunk) == 1:
+                    err_msg = res.error_message or f"HTTP 400 ({res.error_code})"
+                    self.queue.mark_buckets_failed(
+                        chunk_ids,
+                        err_msg,
+                        is_fatal=True,
+                        employee_id=emp_id,
+                    )
+                    dead_total += 1
+                    logger.error(
+                        f"Isolated invalid bucket {chunk_ids[0]} ({res.error_code}): {err_msg}. Moved to DEAD_LETTER."
+                    )
+                else:
+                    sub_synced, sub_dead = self._bisect_fatal_batch(token, emp_id, chunk, fatal_codes)
+                    synced_total += sub_synced
+                    dead_total += sub_dead
+            elif res.http_status == 401 or res.is_revoked:
+                self.auth_manager.clear_credentials()
+                self.state_machine.update_shift_status(ShiftInfo())
+                self.state_machine.set_connected(False)
+                self.queue.mark_buckets_failed(
+                    chunk_ids,
+                    "HTTP 401: Device token revoked during batch isolation",
+                    is_fatal=False,
+                    is_transient=True,
+                    employee_id=emp_id,
+                )
+                break
+            elif res.http_status == 403 or res.is_ineligible:
+                self.state_machine.update_shift_status(ShiftInfo())
+                self.state_machine.set_connected(False)
+                self.queue.mark_buckets_failed(
+                    chunk_ids,
+                    f"HTTP 403 ({res.error_code}): {res.error_message}",
+                    is_fatal=False,
+                    is_transient=True,
+                    employee_id=emp_id,
+                )
+                break
+            else:
+                self.queue.mark_buckets_failed(
+                    chunk_ids,
+                    res.error_message or f"Transient error during isolation (HTTP {res.http_status})",
+                    is_fatal=False,
+                    is_transient=True,
+                    employee_id=emp_id,
+                )
+                break
+
+        return synced_total, dead_total
 
     def heartbeat_now(self) -> bool:
         """Polls backend for device approval, policy, and authoritative shift status."""
@@ -317,12 +478,44 @@ class BackgroundSyncer:
             self.state_machine.set_connected(True)
             self.state_machine.update_shift_status(shift_info)
 
-            # Apply server tracking policy overrides if provided
+            # Enforce authoritative server tracking policy overrides (anti-tamper)
+            policy_changed = False
             if "idle_threshold_seconds" in extra:
-                new_threshold = int(extra["idle_threshold_seconds"])
-                if new_threshold != self.state_machine.idle_threshold_seconds:
-                    logger.info(f"Server updated idle threshold: {new_threshold}s")
-                    self.state_machine.idle_threshold_seconds = new_threshold
+                try:
+                    new_threshold = max(15, min(300, int(extra["idle_threshold_seconds"])))
+                    if new_threshold != self.state_machine.idle_threshold_seconds:
+                        logger.info(f"Server enforced idle threshold: {new_threshold}s")
+                        self.state_machine.idle_threshold_seconds = new_threshold
+                    if self.config.idle_threshold_seconds != new_threshold:
+                        self.config.idle_threshold_seconds = new_threshold
+                        policy_changed = True
+                except (ValueError, TypeError):
+                    pass
+
+            if "sync_interval_seconds" in extra:
+                try:
+                    new_sync_interval = max(15, min(300, int(extra["sync_interval_seconds"])))
+                    if self.config.sync_interval_seconds != new_sync_interval:
+                        logger.info(f"Server enforced sync interval: {new_sync_interval}s")
+                        self.config.sync_interval_seconds = new_sync_interval
+                        policy_changed = True
+                except (ValueError, TypeError):
+                    pass
+
+            if "track_apps" in extra and isinstance(extra["track_apps"], bool):
+                new_track_apps = bool(extra["track_apps"])
+                if self.aggregator is not None and getattr(self.aggregator, "track_apps", None) != new_track_apps:
+                    logger.info(f"Server enforced track_apps: {new_track_apps}")
+                    self.aggregator.track_apps = new_track_apps
+                if self.config.track_apps != new_track_apps:
+                    self.config.track_apps = new_track_apps
+                    policy_changed = True
+
+            if policy_changed:
+                try:
+                    self.config.save()
+                except Exception as e:
+                    logger.debug(f"Could not persist server policy update: {e}")
 
             if self.on_status_change:
                 try:
@@ -335,6 +528,26 @@ class BackgroundSyncer:
             logger.warning("Heartbeat indicates device token is revoked. Clearing local credentials.")
             self.auth_manager.clear_credentials()
             self.state_machine.update_shift_status(ShiftInfo())
+            self.state_machine.set_connected(False)
+            if self.on_status_change:
+                try:
+                    self.on_status_change()
+                except Exception:
+                    pass
+            return False
+
+        elif extra.get("ineligible"):
+            logger.warning(
+                f"Heartbeat indicates employee is currently ineligible ({extra.get('error')}). "
+                "Pausing tracking while preserving paired credentials."
+            )
+            self.state_machine.update_shift_status(ShiftInfo())
+            self.state_machine.set_connected(False)
+            if self.on_status_change:
+                try:
+                    self.on_status_change()
+                except Exception:
+                    pass
             return False
 
         else:

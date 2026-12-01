@@ -138,10 +138,10 @@ class TestPhase4541CoreBugs(unittest.TestCase):
         self.assertIn("1m", html, "Summary HTML must reflect bucket recorded today in local time")
 
     def test_bug03_settings_propagation_to_running_components(self):
-        """BUG-03: Saving settings in dashboard must update running syncer, state machine, and aggregator."""
+        """BUG-03: Employee preferences save cleanly without exposing tamperable policy controls; server policy propagates live."""
         mock_root = MagicMock()
         mock_aggregator = MagicMock()
-        mock_aggregator.track_apps = True
+        mock_aggregator.track_apps = False
 
         dashboard = VaaniDashboard(
             config=self.config,
@@ -153,34 +153,35 @@ class TestPhase4541CoreBugs(unittest.TestCase):
             aggregator=mock_aggregator,
         )
 
-        # Mock UI entry widgets
-        dashboard.entry_url = MagicMock()
-        dashboard.entry_url.get.return_value = "https://new.vaani.internal/api/"
-        dashboard.entry_idle = MagicMock()
-        dashboard.entry_idle.get.return_value = "120"
-        dashboard.entry_sync = MagicMock()
-        dashboard.entry_sync.get.return_value = "30"
-        dashboard.var_track_apps = MagicMock()
-        dashboard.var_track_apps.get.return_value = False
+        # Employee Settings only controls startup and theme (never server URL / idle timeout / sync / track_apps)
         dashboard.var_startup = MagicMock()
-        dashboard.var_startup.get.return_value = False
-
-        with patch("vaani_tracker.ui.dashboard.messagebox.showinfo"), \
-             patch("vaani_tracker.ui.dashboard.set_run_on_startup"):
+        dashboard.var_startup.get.return_value = True
+        with patch("vaani_tracker.ui.dashboard.set_run_on_startup") as mock_startup:
             dashboard._on_save_settings_click()
+            mock_startup.assert_called_once_with(True)
 
-        # 1. Config disk persistence
+        # Authoritative server policy propagates to live running state_machine, aggregator, and config on heartbeat
+        real_syncer = BackgroundSyncer(
+            config=self.config,
+            api_client=MagicMock(),
+            queue=self.queue,
+            auth_manager=self.auth_manager,
+            state_machine=self.state_machine,
+            aggregator=mock_aggregator,
+        )
+        real_syncer.api_client.fetch_status.return_value = (
+            True,
+            ShiftInfo(),
+            {"idle_threshold_seconds": 90, "sync_interval_seconds": 45, "track_apps": True},
+        )
+        self.assertTrue(real_syncer.heartbeat_now())
+
         reloaded = TrackerConfig.load(custom_data_dir=self.data_dir)
-        self.assertEqual(reloaded.backend_url, "https://new.vaani.internal/api")
-        self.assertEqual(reloaded.idle_threshold_seconds, 120)
-        self.assertEqual(reloaded.sync_interval_seconds, 30)
-        self.assertFalse(reloaded.track_apps)
-
-        # 2. In-memory runtime components
-        self.assertEqual(self.syncer.api_client.backend_url, "https://new.vaani.internal/api")
-        self.assertEqual(self.state_machine.idle_threshold_seconds, 120)
-        self.assertFalse(mock_aggregator.track_apps)
-        self.syncer.trigger_immediate_sync.assert_called_once()
+        self.assertEqual(reloaded.idle_threshold_seconds, 90)
+        self.assertEqual(reloaded.sync_interval_seconds, 45)
+        self.assertTrue(reloaded.track_apps)
+        self.assertEqual(self.state_machine.idle_threshold_seconds, 90)
+        self.assertTrue(mock_aggregator.track_apps)
 
     def test_bug04_tray_activation_dispatches_via_pending_activation(self):
         """BUG-04: Tray-triggered dashboard activation must use thread-safe pending activation."""

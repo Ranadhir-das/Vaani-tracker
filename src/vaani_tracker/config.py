@@ -4,10 +4,12 @@ import json
 import logging
 import os
 import platform
+import sys
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, Tuple
+from urllib.parse import urlparse, urlunparse
 
 from .constants import (
     DEFAULT_APP_DIR_NAME,
@@ -24,9 +26,65 @@ from .security.dpapi import (
     unprotect_token,
     is_protected_token,
     DPAPIDecryptionError,
+    DPAPIEncryptionError,
 )
 
 logger = logging.getLogger(__name__)
+
+LOCAL_ALLOWED_HOSTS = {"localhost", "127.0.0.1", "::1", "testserver"}
+PRODUCTION_BASE_DOMAIN = "vaaniapp.co.in"
+
+
+def normalize_and_validate_backend_url(raw_url: str) -> Tuple[bool, str, str]:
+    """Strictly parses, normalizes, and validates a backend URL using urllib.parse.
+
+    Returns (is_valid, normalized_url, error_message).
+    - Upgrades plain HTTP production URLs (vaaniapp.co.in / *.vaaniapp.co.in) to HTTPS.
+    - Rejects non-HTTP(S) schemes (file://, ftp://, etc.) and malformed URLs.
+    - Rejects plain HTTP for non-localhost/loopback remote hosts.
+    """
+    cleaned = (raw_url or "").strip().rstrip("/")
+    if not cleaned:
+        return False, "", "Backend URL cannot be empty."
+
+    # Allow bare domain entry like 'vaaniapp.co.in' by defaulting to https://
+    if "://" not in cleaned:
+        cleaned = f"https://{cleaned}"
+
+    try:
+        parsed = urlparse(cleaned)
+    except Exception:
+        return False, "", "Invalid backend URL format."
+
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        return False, "", f"Unsupported URL scheme '{scheme}'. Only HTTPS (or HTTP for localhost) is allowed."
+
+    hostname = (parsed.hostname or "").lower().rstrip(".")
+    if not hostname:
+        return False, "", "Backend URL must include a valid hostname."
+
+    try:
+        _ = parsed.port  # Validates port range if provided
+    except ValueError:
+        return False, "", "Backend URL contains an invalid port number."
+
+    is_production = hostname == PRODUCTION_BASE_DOMAIN or hostname.endswith(f".{PRODUCTION_BASE_DOMAIN}")
+    is_local = hostname in LOCAL_ALLOWED_HOSTS
+
+    if scheme == "http":
+        if is_production:
+            # Automatically upgrade production HTTP to HTTPS
+            netloc = parsed.netloc
+            if parsed.port == 80:
+                netloc = parsed.hostname or hostname
+            upgraded = urlunparse(("https", netloc, parsed.path.rstrip("/"), "", "", ""))
+            return True, upgraded.rstrip("/"), ""
+        if not is_local:
+            return False, "", "Remote CRM servers must use HTTPS (e.g., https://vaaniapp.co.in)."
+
+    normalized = urlunparse((scheme, parsed.netloc, parsed.path.rstrip("/"), "", "", "")).rstrip("/")
+    return True, normalized, ""
 
 
 def get_default_data_dir() -> Path:
@@ -58,6 +116,7 @@ class TrackerConfig:
     sync_interval_seconds: int = DEFAULT_SYNC_INTERVAL_SECONDS
     track_apps: bool = True
     log_level: str = "INFO"
+    theme: str = "light"
     data_dir: Path = field(default_factory=get_default_data_dir)
     device_uuid: str = field(default_factory=lambda: str(uuid.uuid4()))
     auth_token: Optional[str] = None
@@ -96,17 +155,43 @@ class TrackerConfig:
             except Exception:
                 pass
 
-        # Environment variable overrides
-        backend_url = os.environ.get("VAANI_BACKEND_URL", file_data.get("backend_url", "http://127.0.0.1:8000"))
-        idle_threshold = int(os.environ.get("VAANI_IDLE_THRESHOLD", file_data.get("idle_threshold_seconds", DEFAULT_IDLE_THRESHOLD_SECONDS)))
-        heartbeat_interval = int(os.environ.get("VAANI_HEARTBEAT_INTERVAL", file_data.get("heartbeat_interval_seconds", DEFAULT_HEARTBEAT_INTERVAL_SECONDS)))
-        sync_interval = int(os.environ.get("VAANI_SYNC_INTERVAL", file_data.get("sync_interval_seconds", DEFAULT_SYNC_INTERVAL_SECONDS)))
+        def _safe_clamped_int(raw_val: Any, default_val: int, min_val: int, max_val: int) -> Tuple[int, bool]:
+            try:
+                parsed = int(raw_val)
+            except (ValueError, TypeError):
+                return default_val, True
+            clamped = max(min_val, min(max_val, parsed))
+            return clamped, (clamped != parsed)
+
+        # Environment variable overrides + anti-tamper policy bounds
+        default_backend = "https://vaaniapp.co.in" if getattr(sys, "frozen", False) else "http://127.0.0.1:8000"
+        backend_url = os.environ.get("VAANI_BACKEND_URL", file_data.get("backend_url", default_backend))
+        idle_threshold, idle_clamped = _safe_clamped_int(
+            os.environ.get("VAANI_IDLE_THRESHOLD", file_data.get("idle_threshold_seconds", DEFAULT_IDLE_THRESHOLD_SECONDS)),
+            DEFAULT_IDLE_THRESHOLD_SECONDS,
+            15,
+            300,
+        )
+        heartbeat_interval, hb_clamped = _safe_clamped_int(
+            os.environ.get("VAANI_HEARTBEAT_INTERVAL", file_data.get("heartbeat_interval_seconds", DEFAULT_HEARTBEAT_INTERVAL_SECONDS)),
+            DEFAULT_HEARTBEAT_INTERVAL_SECONDS,
+            15,
+            120,
+        )
+        sync_interval, sync_clamped = _safe_clamped_int(
+            os.environ.get("VAANI_SYNC_INTERVAL", file_data.get("sync_interval_seconds", DEFAULT_SYNC_INTERVAL_SECONDS)),
+            DEFAULT_SYNC_INTERVAL_SECONDS,
+            15,
+            300,
+        )
         track_apps = str(os.environ.get("VAANI_TRACK_APPS", file_data.get("track_apps", True))).lower() in ("true", "1", "yes")
         log_level = os.environ.get("VAANI_LOG_LEVEL", file_data.get("log_level", "INFO")).upper()
+        raw_theme = str(file_data.get("theme", "light")).strip().lower()
+        theme = raw_theme if raw_theme in ("light", "dark") else "light"
         device_uuid = file_data.get("device_uuid") or str(uuid.uuid4())
         raw_token = file_data.get("auth_token")
         auth_token = None
-        needs_migration = False
+        needs_migration = idle_clamped or hb_clamped or sync_clamped
 
         if raw_token:
             if is_protected_token(raw_token):
@@ -143,6 +228,7 @@ class TrackerConfig:
             sync_interval_seconds=sync_interval,
             track_apps=track_apps,
             log_level=log_level,
+            theme=theme,
             data_dir=data_dir,
             device_uuid=device_uuid,
             auth_token=auth_token,
@@ -183,6 +269,7 @@ class TrackerConfig:
             "sync_interval_seconds": self.sync_interval_seconds,
             "track_apps": self.track_apps,
             "log_level": self.log_level,
+            "theme": self.theme if self.theme in ("light", "dark") else "light",
             "device_uuid": self.device_uuid,
             "auth_token": protected_token,
             "registered_employee_id": self.registered_employee_id,

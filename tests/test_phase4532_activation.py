@@ -65,7 +65,7 @@ class TestPhase4532ActivationLifecycle(unittest.TestCase):
 
     def test_session_notifier_running_before_wizard_mainloop(self):
         """Verifies session notifier is started and listening before wizard enters mainloop."""
-        app = VaaniTrackerApp(config=self.config, headless=False)
+        app = VaaniTrackerApp(config=self.config, headless=False, enable_app_mutex=False)
         app.auth_manager.is_authenticated = MagicMock(return_value=False)
 
         state_during_mainloop = {}
@@ -114,7 +114,7 @@ class TestPhase4532ActivationLifecycle(unittest.TestCase):
 
     def test_notifier_startup_failure_cleans_up_and_raises(self):
         """Verifies failure to start session notifier aborts startup safely and releases lock."""
-        app = VaaniTrackerApp(config=self.config, headless=False)
+        app = VaaniTrackerApp(config=self.config, headless=False, enable_app_mutex=False)
         app.auth_manager.is_authenticated = MagicMock(return_value=False)
 
         mock_wizard_instance = MagicMock()
@@ -142,7 +142,7 @@ class TestPhase4532ActivationLifecycle(unittest.TestCase):
 
     def test_activation_dispatches_restore_wizard_on_tk_main_thread(self):
         """Verifies activation received while wizard is active schedules restoration on Tk thread."""
-        app = VaaniTrackerApp(config=self.config, headless=False)
+        app = VaaniTrackerApp(config=self.config, headless=False, enable_app_mutex=False)
         app._running = True
         app.dashboard = None
 
@@ -177,7 +177,7 @@ class TestPhase4532ActivationLifecycle(unittest.TestCase):
 
     def test_activation_with_destroyed_wizard_handled_safely(self):
         """Verifies activation ping after wizard window destruction does not crash or raise."""
-        app = VaaniTrackerApp(config=self.config, headless=False)
+        app = VaaniTrackerApp(config=self.config, headless=False, enable_app_mutex=False)
         app._running = True
         app.dashboard = None
 
@@ -196,7 +196,7 @@ class TestPhase4532ActivationLifecycle(unittest.TestCase):
 
     def test_activation_restores_dashboard_when_dashboard_active(self):
         """Verifies activation restores dashboard when dashboard exists."""
-        app = VaaniTrackerApp(config=self.config, headless=False)
+        app = VaaniTrackerApp(config=self.config, headless=False, enable_app_mutex=False)
         app._running = True
         app._wizard_root = None
 
@@ -219,7 +219,7 @@ class TestPhase4532ActivationLifecycle(unittest.TestCase):
 
     def test_wizard_cancellation_stops_notifier_and_releases_lock(self):
         """Verifies cancelling setup stops notifier thread and releases single-instance mutex."""
-        app = VaaniTrackerApp(config=self.config, headless=False)
+        app = VaaniTrackerApp(config=self.config, headless=False, enable_app_mutex=False)
         app.auth_manager.is_authenticated = MagicMock(return_value=False)
 
         mock_wizard_instance = MagicMock()
@@ -248,7 +248,7 @@ class TestPhase4532ActivationLifecycle(unittest.TestCase):
 
     def test_exception_during_wizard_mainloop_triggers_safe_stop(self):
         """Verifies an unhandled exception in wizard mainloop triggers stop() and releases resources."""
-        app = VaaniTrackerApp(config=self.config, headless=False)
+        app = VaaniTrackerApp(config=self.config, headless=False, enable_app_mutex=False)
         app.auth_manager.is_authenticated = MagicMock(return_value=False)
 
         mock_wizard_instance = MagicMock()

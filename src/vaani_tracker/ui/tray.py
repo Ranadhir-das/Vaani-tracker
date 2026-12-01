@@ -201,7 +201,6 @@ class VaaniTrayApp:
 
         menu_items.extend([
             item("🔄 Sync Now", self._on_sync_now),
-            item("🌐 View Web Summary", self._on_view_summary),
             pystray.Menu.SEPARATOR,
             item("❌ Exit Tracker", self._on_quit),
         ])

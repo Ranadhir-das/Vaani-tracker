@@ -2,16 +2,15 @@
 
 import logging
 import platform
+import sys
 import threading
 from typing import Optional, Callable, Dict, Any
-import urllib.request
-import urllib.error
 
 import tkinter as tk
 from tkinter import ttk, messagebox
 from PIL import Image, ImageTk
 
-from ..config import TrackerConfig
+from ..config import TrackerConfig, normalize_and_validate_backend_url
 from ..constants import APP_VERSION
 from ..client.api import VaaniApiClient
 from ..client.auth import DeviceAuthManager
@@ -20,18 +19,19 @@ from .icons import get_asset_path
 
 logger = logging.getLogger(__name__)
 
-# Dark Slate Theme Colors
-BG_DARK = "#0f172a"          # Slate 900
-BG_CARD = "#1e293b"          # Slate 800
-BG_CARD_HOVER = "#334155"    # Slate 700
-BORDER_COLOR = "#334155"     # Slate 700
-TEXT_MAIN = "#f8fafc"        # Slate 50
-TEXT_MUTED = "#94a3b8"       # Slate 400
-TEXT_DARK = "#64748b"        # Slate 500
-ACCENT = "#38bdf8"           # Sky 400
-ACCENT_HOVER = "#0284c7"     # Sky 600
-COLOR_SUCCESS = "#10b981"    # Emerald 500
-COLOR_DANGER = "#ef4444"     # Red 500
+# Clean Light Theme Colors (matching Vaani CRM workspace)
+BG_DARK = "#f4f6fb"
+BG_CARD = "#ffffff"
+BG_CARD_HOVER = "#eef2ff"
+BORDER_COLOR = "#e2e8f0"
+TEXT_MAIN = "#0f172a"
+TEXT_MUTED = "#475569"
+TEXT_DARK = "#64748b"
+ACCENT = "#4f46e5"
+ACCENT_LIGHT = "#4338ca"
+ACCENT_HOVER = "#4338ca"
+COLOR_SUCCESS = "#059669"
+COLOR_DANGER = "#e11d48"
 
 
 class FirstRunWizard:
@@ -231,15 +231,30 @@ class FirstRunWizard:
             text="Get Started →",
             font=("Segoe UI", 10, "bold"),
             bg=ACCENT,
-            fg="#000000",
+            fg="#ffffff",
             activebackground=ACCENT_HOVER,
+            activeforeground="#ffffff",
             relief="flat",
             padx=20,
             pady=8,
             cursor="hand2",
-            command=lambda: self.show_step(2),
+            command=self._on_welcome_next,
         )
         btn_next.pack(side="right")
+
+    def _on_welcome_next(self) -> None:
+        """Advances to Sign In directly on frozen production builds (locking vaaniapp.co.in), or Step 2 in dev mode."""
+        if getattr(sys, "frozen", False):
+            prod_url = "https://vaaniapp.co.in"
+            self.config.backend_url = prod_url
+            try:
+                self.config.save()
+            except Exception:
+                pass
+            self.api_client.backend_url = prod_url
+            self.show_step(3)
+        else:
+            self.show_step(2)
 
     # --------------------------------------------------------------------------
     # STEP 2: SERVER CONNECTION
@@ -250,7 +265,7 @@ class FirstRunWizard:
 
         lbl_desc = tk.Label(
             self.step_container,
-            text="Configure the target Vaani CRM server base URL.",
+            text="Connect to your Vaani CRM server over HTTPS.",
             font=("Segoe UI", 9),
             fg=TEXT_MUTED,
             bg=BG_DARK,
@@ -263,9 +278,22 @@ class FirstRunWizard:
         lbl_u = tk.Label(card, text="Vaani Backend Base URL", font=("Segoe UI", 9, "bold"), fg=TEXT_MAIN, bg=BG_CARD)
         lbl_u.pack(anchor="w", pady=(0, 6))
 
-        self.entry_backend_url = tk.Entry(card, font=("Segoe UI", 10), bg=BG_DARK, fg=TEXT_MAIN, insertbackground=TEXT_MAIN, relief="flat", bd=4)
-        self.entry_backend_url.insert(0, self.config.backend_url)
-        self.entry_backend_url.pack(fill="x", pady=(0, 12))
+        initial_url = self.config.backend_url
+        if getattr(sys, "frozen", False) and initial_url in ("", "http://127.0.0.1:8000"):
+            initial_url = "https://vaaniapp.co.in"
+
+        self.entry_backend_url = tk.Entry(
+            card,
+            font=("Segoe UI", 10),
+            bg=BG_DARK,
+            fg=TEXT_MAIN,
+            insertbackground=TEXT_MAIN,
+            relief="flat",
+            highlightbackground=BORDER_COLOR,
+            highlightthickness=1,
+        )
+        self.entry_backend_url.insert(0, initial_url)
+        self.entry_backend_url.pack(fill="x", ipady=5, pady=(0, 12))
 
         # Test Connection Button & Status
         test_f = tk.Frame(card, bg=BG_CARD)
@@ -278,6 +306,7 @@ class FirstRunWizard:
             bg=BG_CARD_HOVER,
             fg=TEXT_MAIN,
             activebackground=BORDER_COLOR,
+            activeforeground=TEXT_MAIN,
             relief="flat",
             padx=12,
             pady=6,
@@ -299,6 +328,8 @@ class FirstRunWizard:
             font=("Segoe UI", 9),
             bg=BG_CARD,
             fg=TEXT_MAIN,
+            activebackground=BG_CARD_HOVER,
+            activeforeground=TEXT_MAIN,
             relief="flat",
             padx=16,
             pady=8,
@@ -312,8 +343,9 @@ class FirstRunWizard:
             text="Next: Device Pairing →",
             font=("Segoe UI", 10, "bold"),
             bg=ACCENT,
-            fg="#000000",
+            fg="#ffffff",
             activebackground=ACCENT_HOVER,
+            activeforeground="#ffffff",
             relief="flat",
             padx=20,
             pady=8,
@@ -323,55 +355,37 @@ class FirstRunWizard:
         btn_next.pack(side="right")
 
     def _on_test_connection(self) -> None:
-        """Verifies backend URL reachability."""
-        url = self.entry_backend_url.get().strip().rstrip("/")
-        self.lbl_conn_status.configure(text="Checking server...", fg=ACCENT)
+        """Verifies backend URL reachability via VaaniApiClient security policy."""
+        raw_url = self.entry_backend_url.get().strip()
+        is_valid, norm_url, err_msg = normalize_and_validate_backend_url(raw_url)
+        if not is_valid:
+            self.lbl_conn_status.configure(text=f"✗ {err_msg}", fg=COLOR_DANGER)
+            return
+
+        self.lbl_conn_status.configure(text="Checking server...", fg=ACCENT_LIGHT)
         self.btn_test_conn.configure(state="disabled")
 
         def _worker():
-            reachable = False
-            err_msg = ""
-            try:
-                req = urllib.request.Request(
-                    f"{url}/api/v1/desktop-tracker/status/",
-                    headers={"User-Agent": "VaaniSetupWizard/1.0"},
-                )
-                with urllib.request.urlopen(req, timeout=5.0) as resp:
-                    reachable = True
-            except urllib.error.HTTPError as e:
-                # 401 or 403 means server responded and endpoint exists
-                if e.code in (401, 403, 400, 405):
-                    reachable = True
-                else:
-                    err_msg = f"HTTP {e.code}"
-            except Exception as e:
-                err_msg = "Cannot connect"
+            probe_client = VaaniApiClient(norm_url)
+            reachable, http_code, msg = probe_client.ping_server()
 
             def _ui():
                 self.btn_test_conn.configure(state="normal")
                 if reachable:
                     self.lbl_conn_status.configure(text="✓ Server reached successfully!", fg=COLOR_SUCCESS)
                 else:
-                    self.lbl_conn_status.configure(text=f"✗ Unreachable: {err_msg}", fg=COLOR_DANGER)
+                    self.lbl_conn_status.configure(text=f"✗ Unreachable: {msg}", fg=COLOR_DANGER)
 
             self.root.after(0, _ui)
 
-        threading.Thread(target=_worker, daemon=True).start()
+        threading.Thread(target=_worker, daemon=True, name="WizardConnProbe").start()
 
     def _on_connection_next(self) -> None:
-        url = self.entry_backend_url.get().strip().rstrip("/")
-        if not url:
-            messagebox.showerror("Error", "Please enter a valid backend URL.", parent=self.root)
+        raw_url = self.entry_backend_url.get().strip()
+        is_valid, url, err_msg = normalize_and_validate_backend_url(raw_url)
+        if not is_valid:
+            messagebox.showerror("Invalid Backend URL", err_msg, parent=self.root)
             return
-
-        # Enforce HTTPS for production domain
-        if "vaaniapp.co.in" in url:
-            if url.startswith("http://"):
-                url = "https://" + url[7:]
-            elif not url.startswith("https://"):
-                url = "https://" + url
-        elif not url.startswith("http://") and not url.startswith("https://"):
-            url = "http://" + url
 
         self.config.backend_url = url
         self.config.save()
@@ -445,9 +459,10 @@ class FirstRunWizard:
             insertbackground=TEXT_MAIN,
             justify="center",
             relief="flat",
-            bd=6,
+            highlightbackground=BORDER_COLOR,
+            highlightthickness=1,
         )
-        self.entry_code.pack(fill="x", pady=(0, 10))
+        self.entry_code.pack(fill="x", ipady=6, pady=(0, 10))
         self.entry_code.bind("<Return>", lambda e: self._on_pair_click())
 
         lbl_hint = tk.Label(
@@ -473,13 +488,29 @@ class FirstRunWizard:
             fg=TEXT_MAIN,
             insertbackground=TEXT_MAIN,
             relief="flat",
-            bd=5,
+            highlightbackground=BORDER_COLOR,
+            highlightthickness=1,
         )
-        self.entry_username.pack(fill="x", pady=(0, 8))
+        self.entry_username.pack(fill="x", ipady=5, pady=(0, 8))
         self.entry_username.bind("<Return>", lambda e: self.entry_password.focus_set())
 
-        lbl_pwd = tk.Label(self.frame_credentials, text="Password", font=("Segoe UI", 9, "bold"), fg=TEXT_MAIN, bg=BG_CARD)
-        lbl_pwd.pack(anchor="w", pady=(0, 4))
+        pwd_hdr = tk.Frame(self.frame_credentials, bg=BG_CARD)
+        pwd_hdr.pack(fill="x", pady=(0, 4))
+        tk.Label(pwd_hdr, text="Password", font=("Segoe UI", 9, "bold"), fg=TEXT_MAIN, bg=BG_CARD).pack(side="left")
+
+        self._var_show_pwd = tk.BooleanVar(master=self.root, value=False)
+        tk.Checkbutton(
+            pwd_hdr,
+            text="Show password",
+            variable=self._var_show_pwd,
+            font=("Segoe UI", 8),
+            fg=TEXT_MUTED,
+            bg=BG_CARD,
+            activebackground=BG_CARD,
+            activeforeground=TEXT_MAIN,
+            selectcolor=BG_DARK,
+            command=lambda: self.entry_password.configure(show="" if self._var_show_pwd.get() else "•"),
+        ).pack(side="right")
 
         self.entry_password = tk.Entry(
             self.frame_credentials,
@@ -489,9 +520,10 @@ class FirstRunWizard:
             fg=TEXT_MAIN,
             insertbackground=TEXT_MAIN,
             relief="flat",
-            bd=5,
+            highlightbackground=BORDER_COLOR,
+            highlightthickness=1,
         )
-        self.entry_password.pack(fill="x", pady=(0, 10))
+        self.entry_password.pack(fill="x", ipady=5, pady=(0, 10))
         self.entry_password.bind("<Return>", lambda e: self._on_pair_click())
 
         self.lbl_creds_hint = tk.Label(
@@ -506,24 +538,29 @@ class FirstRunWizard:
         self.lbl_creds_hint.pack(anchor="w")
 
         # Error label (shared in card)
-        self.lbl_pair_error = tk.Label(card, text="", font=("Segoe UI", 9), fg=COLOR_DANGER, bg=BG_CARD)
-        self.lbl_pair_error.pack(anchor="w", pady=(4, 0))
+        self.lbl_pair_error = tk.Label(card, text="", font=("Segoe UI", 9, "bold"), fg=COLOR_DANGER, bg=BG_CARD, wraplength=540, justify="left")
+        self.lbl_pair_error.pack(anchor="w", pady=(6, 0))
 
         # Bottom Button Bar
         self.btn_bar3 = tk.Frame(self.step_container, bg=BG_DARK)
         self.btn_bar3.pack(side="bottom", fill="x", pady=(12, 0))
 
+        back_target = 1 if getattr(sys, "frozen", False) else 2
         btn_back = tk.Button(
             self.btn_bar3,
             text="← Back",
             font=("Segoe UI", 9),
             bg=BG_CARD,
             fg=TEXT_MAIN,
+            activebackground=BG_CARD_HOVER,
+            activeforeground=TEXT_MAIN,
             relief="flat",
+            highlightbackground=BORDER_COLOR,
+            highlightthickness=1,
             padx=16,
             pady=8,
             cursor="hand2",
-            command=lambda: self.show_step(2),
+            command=lambda: self.show_step(back_target),
         )
         btn_back.pack(side="left")
 
@@ -532,8 +569,9 @@ class FirstRunWizard:
             text="Pair Workstation 🔗",
             font=("Segoe UI", 10, "bold"),
             bg=COLOR_SUCCESS,
-            fg="#000000",
-            activebackground=COLOR_SUCCESS,
+            fg="#ffffff",
+            activebackground="#047857",
+            activeforeground="#ffffff",
             relief="flat",
             padx=20,
             pady=8,
@@ -542,8 +580,9 @@ class FirstRunWizard:
         )
         self.btn_pair.pack(side="right")
 
-        # Default to Pairing Code method
-        self._set_auth_method("PAIRING_CODE")
+        # On frozen production builds default to CRM Login (all employees know their login); keep PAIRING_CODE in dev/test
+        default_method = "CREDENTIALS" if getattr(sys, "frozen", False) else "PAIRING_CODE"
+        self._set_auth_method(default_method)
 
     def _set_auth_method(self, method: str) -> None:
         """Switches active authentication method view."""
@@ -551,7 +590,7 @@ class FirstRunWizard:
         self.lbl_pair_error.configure(text="")
 
         if method == "PAIRING_CODE":
-            self.btn_tab_code.configure(bg=ACCENT, fg="#000000")
+            self.btn_tab_code.configure(bg=ACCENT, fg="#ffffff")
             self.btn_tab_creds.configure(bg=BG_CARD_HOVER, fg=TEXT_MUTED)
             self.frame_credentials.pack_forget()
             self.frame_pairing_code.pack(fill="x")
@@ -560,7 +599,7 @@ class FirstRunWizard:
                 self.btn_pair.configure(text="Pair Workstation 🔗")
         else:
             self.btn_tab_code.configure(bg=BG_CARD_HOVER, fg=TEXT_MUTED)
-            self.btn_tab_creds.configure(bg=ACCENT, fg="#000000")
+            self.btn_tab_creds.configure(bg=ACCENT, fg="#ffffff")
             self.frame_pairing_code.pack_forget()
             self.frame_credentials.pack(fill="x")
             self.entry_username.focus_set()
@@ -648,7 +687,15 @@ class FirstRunWizard:
                             fg=COLOR_DANGER,
                         )
                 else:
-                    err = resp.get("message") or resp.get("error") or "Authentication failed. Check credentials or server status."
+                    err_code = str(resp.get("error") or "").upper()
+                    if err_code == "INELIGIBLE_EMPLOYEE":
+                        err = "Your account is not enabled for Desktop Tracker yet. Please ask your Vaani CRM Admin to enable Desktop PC Tracking on your profile."
+                    elif err_code == "INVALID_CREDENTIALS":
+                        err = "Invalid CRM username or password. Please check your credentials and try again."
+                    elif err_code == "NETWORK_UNREACHABLE":
+                        err = "Cannot reach Vaani CRM (vaaniapp.co.in). Check your internet connection and try again."
+                    else:
+                        err = resp.get("message") or resp.get("error") or "Authentication failed. Check credentials or server status."
                     self.lbl_pair_error.configure(text=f"✗ {err}", fg=COLOR_DANGER)
 
             self.root.after(0, _ui)
@@ -695,17 +742,33 @@ class FirstRunWizard:
             lbl_v = tk.Label(row, text=str(val), font=("Segoe UI", 9, "bold"), fg=col, bg=BG_CARD, anchor="w")
             lbl_v.pack(side="left")
 
+        # Optional auto-start preference on completion
+        self._var_wizard_startup = tk.BooleanVar(master=self.root, value=True)
+        if getattr(sys, "frozen", False):
+            tk.Checkbutton(
+                self.step_container,
+                text="Launch Vaani Tracker automatically when Windows starts (Recommended)",
+                variable=self._var_wizard_startup,
+                font=("Segoe UI", 9),
+                fg=TEXT_MAIN,
+                bg=BG_DARK,
+                activebackground=BG_DARK,
+                activeforeground=TEXT_MAIN,
+                selectcolor=BG_CARD,
+            ).pack(anchor="w", pady=(0, 8))
+
         # Bottom Button Bar
         btn_bar = tk.Frame(self.step_container, bg=BG_DARK)
-        btn_bar.pack(side="bottom", fill="x", pady=(16, 0))
+        btn_bar.pack(side="bottom", fill="x", pady=(12, 0))
 
         btn_finish = tk.Button(
             btn_bar,
             text="Launch Vaani Tracker 🚀",
             font=("Segoe UI", 11, "bold"),
             bg=ACCENT,
-            fg="#000000",
+            fg="#ffffff",
             activebackground=ACCENT_HOVER,
+            activeforeground="#ffffff",
             relief="flat",
             padx=24,
             pady=10,
@@ -715,8 +778,14 @@ class FirstRunWizard:
         btn_finish.pack(side="right")
 
     def _on_finish_click(self) -> None:
-        """Finishes wizard, destroys wizard window, and calls on_complete."""
+        """Finishes wizard, applies startup preference on frozen builds, destroys wizard window, and calls on_complete."""
         logger.info("First-run setup wizard finished.")
+        if getattr(sys, "frozen", False) and hasattr(self, "_var_wizard_startup") and self._var_wizard_startup.get():
+            try:
+                from .dashboard import set_run_on_startup
+                set_run_on_startup(True)
+            except Exception as e:
+                logger.debug(f"Could not configure Windows startup on wizard finish: {e}")
         self.completed = True
         try:
             self.root.quit()

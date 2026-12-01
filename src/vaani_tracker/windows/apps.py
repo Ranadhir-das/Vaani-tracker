@@ -13,6 +13,38 @@ logger = logging.getLogger(__name__)
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 
 
+def _configure_process_api_prototypes(user32, kernel32) -> None:
+    """Configures explicit 64-bit safe ctypes prototypes for process identification APIs."""
+    from ctypes import wintypes
+
+    user32.GetForegroundWindow.argtypes = []
+    user32.GetForegroundWindow.restype = wintypes.HWND
+
+    user32.GetWindowThreadProcessId.argtypes = [
+        wintypes.HWND,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+
+    kernel32.OpenProcess.argtypes = [
+        wintypes.DWORD,
+        wintypes.BOOL,
+        wintypes.DWORD,
+    ]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+
+    kernel32.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+
 class WindowsProcessIdentifier:
     """Safely identifies the foreground application's executable basename.
 
@@ -31,6 +63,7 @@ class WindowsProcessIdentifier:
             try:
                 self._user32 = ctypes.windll.user32
                 self._kernel32 = ctypes.windll.kernel32
+                _configure_process_api_prototypes(self._user32, self._kernel32)
             except Exception as e:
                 logger.warning(f"Could not load Windows user32/kernel32: {e}")
 
@@ -47,11 +80,13 @@ class WindowsProcessIdentifier:
             return None
 
         try:
+            from ctypes import wintypes
+
             hwnd = self._user32.GetForegroundWindow()
             if not hwnd:
                 return None
 
-            pid = ctypes.c_ulong()
+            pid = wintypes.DWORD(0)
             self._user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
             if not pid.value:
                 return None
@@ -66,7 +101,7 @@ class WindowsProcessIdentifier:
 
             try:
                 buf = ctypes.create_unicode_buffer(1024)
-                size = ctypes.c_ulong(1024)
+                size = wintypes.DWORD(1024)
                 # QueryFullProcessImageNameW is supported on Windows Vista and newer (Win 10/11)
                 success = self._kernel32.QueryFullProcessImageNameW(
                     h_process,

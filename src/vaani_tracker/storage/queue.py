@@ -1,6 +1,6 @@
 """Thread-safe SQLite Write-Ahead Log (WAL) event queue with employee isolation and migrations."""
 
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 import json
 import logging
 import shutil
@@ -14,6 +14,7 @@ from ..constants import (
     TrackerState,
     SyncStatus,
     MAX_RETRY_COUNT,
+    MAX_OFFLINE_DAYS,
     DEFAULT_SQLITE_BUSY_TIMEOUT_MS,
 )
 from ..models import ActivityBucket, AppUsage, current_utc_iso
@@ -440,7 +441,7 @@ class ActivityQueue:
         self,
         employee_id: Optional[int] = None,
         limit: int = 50,
-        max_retries: int = MAX_RETRY_COUNT,
+        max_retries: Optional[int] = None,
         allow_unfiltered: bool = False,
     ) -> List[ActivityBucket]:
         """Retrieves a batch of pending activity buckets ordered by bucket_start.
@@ -449,7 +450,8 @@ class ActivityQueue:
         - If employee_id is provided, strictly filters to that employee's buckets.
         - If employee_id is None, fails closed and returns an empty list unless
           allow_unfiltered=True is explicitly passed for diagnostics.
-        - Excludes records that have reached max_retries or are in DEAD_LETTER / ORPHANED status.
+        - Excludes DEAD_LETTER and ORPHANED records; transient FAILED records remain
+          eligible until explicitly dead-lettered (or bounded if max_retries is specified).
         """
         buckets: List[ActivityBucket] = []
         if employee_id is None and not allow_unfiltered:
@@ -459,33 +461,29 @@ class ActivityQueue:
         with self._lock:
             conn = self._get_connection()
             try:
+                if max_retries is not None:
+                    status_clause = "(sync_status = ? OR (sync_status = ? AND retry_count < ?))"
+                    status_params: List[Any] = [SyncStatus.PENDING.value, SyncStatus.FAILED.value, max_retries]
+                else:
+                    status_clause = "sync_status IN (?, ?)"
+                    status_params = [SyncStatus.PENDING.value, SyncStatus.FAILED.value]
+
                 if employee_id is not None:
-                    cursor = conn.execute("""
+                    cursor = conn.execute(f"""
                         SELECT * FROM activity_buckets
                         WHERE employee_id = ?
-                          AND (sync_status = ? OR (sync_status = ? AND retry_count < ?))
+                          AND {status_clause}
                         ORDER BY bucket_start ASC
                         LIMIT ?;
-                    """, (
-                        employee_id,
-                        SyncStatus.PENDING.value,
-                        SyncStatus.FAILED.value,
-                        max_retries,
-                        limit,
-                    ))
+                    """, [employee_id] + status_params + [limit])
                 else:
                     # In explicit diagnostic queries
-                    cursor = conn.execute("""
+                    cursor = conn.execute(f"""
                         SELECT * FROM activity_buckets
-                        WHERE (sync_status = ? OR (sync_status = ? AND retry_count < ?))
+                        WHERE {status_clause}
                         ORDER BY bucket_start ASC
                         LIMIT ?;
-                    """, (
-                        SyncStatus.PENDING.value,
-                        SyncStatus.FAILED.value,
-                        max_retries,
-                        limit,
-                    ))
+                    """, status_params + [limit])
 
                 for row in cursor.fetchall():
                     raw_apps = json.loads(row["apps_json"])
@@ -567,8 +565,16 @@ class ActivityQueue:
         is_fatal: bool = False,
         max_retries: int = MAX_RETRY_COUNT,
         employee_id: Optional[int] = None,
+        is_transient: bool = False,
+        max_offline_days: int = MAX_OFFLINE_DAYS,
     ) -> None:
         """Increments retry count and marks buckets as FAILED or DEAD_LETTER.
+
+        - When `is_fatal=True`: immediately moves to DEAD_LETTER (permanent schema/policy rejection).
+        - When `is_transient=True`: keeps buckets in FAILED (retryable) regardless of retry_count,
+          only transitioning to DEAD_LETTER if the bucket is older than `max_offline_days` (default 7 days).
+          This guarantees multi-hour or multi-day offline outages never silently drop employee activity.
+        - Otherwise: transitions to DEAD_LETTER once retry_count reaches `max_retries`.
 
         Enforces employee ownership predicate when employee_id is provided.
         """
@@ -592,6 +598,26 @@ class ActivityQueue:
                                 last_error = ?
                             WHERE bucket_id IN ({placeholders}){emp_predicate};
                         """, [SyncStatus.DEAD_LETTER.value, error_message[:255]] + bucket_ids + emp_param)
+                    elif is_transient:
+                        # Transient outage/server error: remain retryable for up to max_offline_days
+                        cutoff_iso = (
+                            datetime.now(timezone.utc) - timedelta(days=max(1, int(max_offline_days)))
+                        ).isoformat()
+                        conn.execute(f"""
+                            UPDATE activity_buckets
+                            SET sync_status = CASE
+                                    WHEN created_at < ? THEN ?
+                                    ELSE ?
+                                END,
+                                retry_count = retry_count + 1,
+                                last_error = ?
+                            WHERE bucket_id IN ({placeholders}){emp_predicate};
+                        """, [
+                            cutoff_iso,
+                            SyncStatus.DEAD_LETTER.value,
+                            SyncStatus.FAILED.value,
+                            error_message[:255],
+                        ] + bucket_ids + emp_param)
                     else:
                         # Bounded retry: if retry_count exceeds threshold, transition to DEAD_LETTER
                         conn.execute(f"""
@@ -610,6 +636,47 @@ class ActivityQueue:
                             error_message[:255],
                         ] + bucket_ids + emp_param)
                     conn.execute("COMMIT;")
+                except Exception:
+                    conn.execute("ROLLBACK;")
+                    raise
+            finally:
+                conn.close()
+
+    def requeue_dead_letters(
+        self,
+        employee_id: Optional[int] = None,
+        max_age_days: Optional[int] = MAX_OFFLINE_DAYS,
+    ) -> int:
+        """Moves DEAD_LETTER buckets back to PENDING for retry (optionally bounded by age)."""
+        with self._lock:
+            conn = self._get_connection()
+            try:
+                conn.execute("BEGIN IMMEDIATE;")
+                try:
+                    clauses = ["sync_status = ?"]
+                    params: List[Any] = [SyncStatus.DEAD_LETTER.value]
+                    if employee_id is not None:
+                        clauses.append("employee_id = ?")
+                        params.append(employee_id)
+                    if max_age_days is not None:
+                        cutoff_iso = (
+                            datetime.now(timezone.utc) - timedelta(days=max(0, int(max_age_days)))
+                        ).isoformat()
+                        clauses.append("created_at >= ?")
+                        params.append(cutoff_iso)
+
+                    where_sql = " AND ".join(clauses)
+                    cur = conn.execute(
+                        f"""
+                        UPDATE activity_buckets
+                        SET sync_status = ?, retry_count = 0, last_error = NULL
+                        WHERE {where_sql};
+                        """,
+                        [SyncStatus.PENDING.value] + params,
+                    )
+                    requeued = cur.rowcount or 0
+                    conn.execute("COMMIT;")
+                    return requeued
                 except Exception:
                     conn.execute("ROLLBACK;")
                     raise

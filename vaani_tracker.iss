@@ -2,7 +2,7 @@
 ; Generates Windows installer (VaaniTrackerSetup.exe) with branded icons, desktop shortcut, and startup integration.
 
 #define MyAppName "Vaani Desktop Tracker"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.1.0"
 #define MyAppPublisher "Vaani Telecalling CRM"
 #define MyAppURL "https://vaaniapp.co.in"
 #define MyAppExeName "VaaniTracker.exe"

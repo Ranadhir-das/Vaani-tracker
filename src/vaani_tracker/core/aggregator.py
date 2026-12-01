@@ -17,13 +17,25 @@ from .state_machine import TrackingStateMachine
 logger = logging.getLogger(__name__)
 
 
+def _parse_utc_iso(iso_str: str) -> Optional[datetime]:
+    """Parses an ISO-8601 timestamp into a timezone-aware UTC datetime."""
+    if not iso_str:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(iso_str).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except Exception:
+        return None
+
+
 def _add_seconds_to_iso(iso_str: str, seconds: float) -> str:
     """Adds floating-point seconds to an ISO-8601 UTC timestamp string."""
-    try:
-        dt = datetime.fromisoformat(iso_str)
+    dt = _parse_utc_iso(iso_str)
+    if dt is not None:
         return (dt + timedelta(seconds=seconds)).isoformat()
-    except Exception:
-        return current_utc_iso()
+    return current_utc_iso()
 
 
 class ActivityAggregator:
@@ -56,6 +68,7 @@ class ActivityAggregator:
         self._evaluating_tick_state = False
 
         # Current bucket in-progress accumulation (floating-point for sub-second precision)
+        self._last_bucket_end_dt: Optional[datetime] = None
         self._bucket_start_utc: str = current_utc_iso()
         self._bucket_start_mono: float = self._clock()
         self._bucket_elapsed_seconds: float = 0.0
@@ -166,11 +179,36 @@ class ActivityAggregator:
                     self._is_paused = True
                 return
 
+            # Break start (PAUSED): finalize and persist any pre-break activity immediately
+            # so pre-break work is never merged into the break window and zeroed out by backend.
+            if new_state == TrackerState.PAUSED:
+                if old_state not in (TrackerState.STOPPED, TrackerState.DISCONNECTED, TrackerState.PAUSED):
+                    self._last_tracking_state = old_state
+                    if old_state == TrackerState.LOCKED:
+                        self._is_locked = True
+                self._pending_transitions.clear()
+                try:
+                    self.close_current_bucket()
+                except (sqlite3.Error, OSError, TimeoutError) as exc:
+                    logger.error(f"Failed to close bucket on transition to PAUSED: {exc}")
+                self._reset_bucket_accumulators()
+                self._is_paused = True
+                return
+
+            # Break end (resuming from PAUSED): start a clean post-break bucket anchored at resume time.
+            if old_state == TrackerState.PAUSED:
+                self._pending_transitions.clear()
+                now_mono = self._clock()
+                now_utc = current_utc_iso()
+                self._reset_bucket_accumulators(start_utc=now_utc, start_mono=now_mono)
+                self._is_paused = False
+                if new_state == TrackerState.LOCKED:
+                    self._is_locked = True
+                return
+
             # Update sticky flags for the current bucket lifetime
             if new_state == TrackerState.LOCKED:
                 self._is_locked = True
-            elif new_state == TrackerState.PAUSED:
-                self._is_paused = True
 
             # If the transition occurred during tick's own state evaluation at the start of the tick,
             # this transition applies to the whole upcoming tick slice; no mid-tick splitting needed.
@@ -357,20 +395,14 @@ class ActivityAggregator:
             TrackerState.ACTIVE,
             TrackerState.IDLE,
             TrackerState.LOCKED,
-            TrackerState.SLEEPING,
-            TrackerState.PAUSED,
         ):
             return curr_state
 
-        # Transitioned to STOPPED or DISCONNECTED when closing bucket
+        # Transitioned to PAUSED, SLEEPING, STOPPED, or DISCONNECTED while flushing active work
         if active_int >= idle_int:
             return TrackerState.ACTIVE
         if self._is_locked or self._last_tracking_state == TrackerState.LOCKED:
             return TrackerState.LOCKED
-        if self._is_paused or self._last_tracking_state == TrackerState.PAUSED:
-            return TrackerState.PAUSED
-        if self._is_sleeping or self._last_tracking_state == TrackerState.SLEEPING:
-            return TrackerState.SLEEPING
         return TrackerState.IDLE
 
     def close_current_bucket(
@@ -421,10 +453,10 @@ class ActivityAggregator:
                     active_int -= (excess - idle_int)
                     idle_int = 0
 
-            # Rule 1 & Invariant: active_int + idle_int <= actual bucket duration (with max 1s rounding tolerance)
+            # Rule 1 & Invariant: active_int + idle_int <= actual bucket duration (no +1s overflow)
             # A bucket cannot record more tracked time than its physical elapsed duration or accumulated tick duration.
             elapsed_duration = max(elapsed_mono, self._bucket_elapsed_seconds)
-            max_allowed = max(1, int(round(elapsed_duration)) + 1)
+            max_allowed = max(1, int(round(elapsed_duration)))
             if (active_int + idle_int) > max_allowed:
                 excess = (active_int + idle_int) - max_allowed
                 if idle_int >= excess:
@@ -441,13 +473,30 @@ class ActivityAggregator:
                 self._reset_bucket_accumulators(start_utc=end_utc, start_mono=now_mono)
                 return None
 
-            # Calculate consistent bucket_end_utc
+            # Calculate consistent bucket_end_utc satisfying backend invariants:
+            # 1. b_end > b_start
+            # 2. (active_int + idle_int) <= int((b_end - b_start).total_seconds())
+            # 3. int((b_end - b_start).total_seconds()) <= MAX_BUCKET_DURATION_SECONDS (120s)
+            total_tracked = active_int + idle_int
+            start_dt = _parse_utc_iso(self._bucket_start_utc) or datetime.now(timezone.utc)
             if end_utc is not None:
-                bucket_end_utc = end_utc
-            elif (active_int + idle_int) >= self.bucket_duration_seconds:
-                bucket_end_utc = _add_seconds_to_iso(self._bucket_start_utc, float(active_int + idle_int))
+                end_dt = _parse_utc_iso(end_utc) or (start_dt + timedelta(seconds=total_tracked))
+            elif total_tracked >= self.bucket_duration_seconds:
+                end_dt = start_dt + timedelta(seconds=total_tracked)
             else:
-                bucket_end_utc = current_utc_iso()
+                end_dt = datetime.now(timezone.utc)
+
+            min_end_dt = start_dt + timedelta(seconds=max(1, total_tracked))
+            max_span_secs = max(120, self.bucket_duration_seconds)
+            max_end_dt = start_dt + timedelta(seconds=max_span_secs)
+
+            if end_dt < min_end_dt:
+                end_dt = min_end_dt
+            elif end_dt > max_end_dt:
+                # Guard against wall-clock jumps or unnotified suspend gaps >120s
+                end_dt = min_end_dt
+
+            bucket_end_utc = end_dt.isoformat()
 
             # Assemble and normalize app usages so sum <= active_int
             app_usage_objs = []
@@ -536,6 +585,7 @@ class ActivityAggregator:
             # Commit carryover remainders and reset accumulators only after persistence succeeds
             self._active_carryover = next_active_carryover
             self._idle_carryover = next_idle_carryover
+            self._last_bucket_end_dt = end_dt
             self._reset_bucket_accumulators(start_utc=bucket_end_utc, start_mono=now_mono)
             return bucket
         finally:
@@ -545,7 +595,12 @@ class ActivityAggregator:
         self, start_utc: Optional[str] = None, start_mono: Optional[float] = None
     ) -> None:
         """Resets in-memory accumulation counters for the next bucket."""
-        self._bucket_start_utc = start_utc or current_utc_iso()
+        candidate_dt = _parse_utc_iso(start_utc) if start_utc else datetime.now(timezone.utc)
+        if candidate_dt is None:
+            candidate_dt = datetime.now(timezone.utc)
+        if self._last_bucket_end_dt is not None and candidate_dt < self._last_bucket_end_dt:
+            candidate_dt = self._last_bucket_end_dt
+        self._bucket_start_utc = candidate_dt.isoformat()
         self._bucket_start_mono = start_mono if start_mono is not None else self._clock()
         self._bucket_elapsed_seconds = 0.0
         self._active_seconds_float = 0.0

@@ -16,6 +16,21 @@ class LASTINPUTINFO(ctypes.Structure):
     ]
 
 
+def _configure_idle_api_prototypes(user32, kernel32) -> None:
+    """Configures explicit 64-bit safe ctypes prototypes for idle detection APIs."""
+    from ctypes import wintypes
+
+    user32.GetLastInputInfo.argtypes = [ctypes.POINTER(LASTINPUTINFO)]
+    user32.GetLastInputInfo.restype = wintypes.BOOL
+
+    if hasattr(kernel32, "GetTickCount64"):
+        kernel32.GetTickCount64.argtypes = []
+        kernel32.GetTickCount64.restype = ctypes.c_ulonglong
+
+    kernel32.GetTickCount.argtypes = []
+    kernel32.GetTickCount.restype = wintypes.DWORD
+
+
 class WindowsIdleDetector:
     """Detects seconds elapsed since the user last provided keyboard or mouse input."""
 
@@ -29,6 +44,7 @@ class WindowsIdleDetector:
             try:
                 self._user32 = ctypes.windll.user32
                 self._kernel32 = ctypes.windll.kernel32
+                _configure_idle_api_prototypes(self._user32, self._kernel32)
             except Exception as e:
                 logger.warning(f"Could not load Windows user32/kernel32 libraries: {e}")
 

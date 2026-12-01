@@ -96,7 +96,7 @@ class TestShutdownLifecycle(unittest.TestCase):
 
     def test_scenario_3_ctrl_c_and_tray_exit_concurrently_do_not_race(self):
         """Scenario 3: Ctrl+C and tray Exit concurrently do not race."""
-        app = VaaniTrackerApp(config=self.config, headless=True)
+        app = VaaniTrackerApp(config=self.config, headless=True, enable_app_mutex=False)
         app.start()
 
         # Track number of times close_current_bucket is invoked
@@ -180,7 +180,7 @@ class TestShutdownLifecycle(unittest.TestCase):
 
     def test_scenario_7_listener_startup_failure_cleanup(self):
         """Scenario 7: Listener startup failure cleanup."""
-        app = VaaniTrackerApp(config=self.config, headless=True)
+        app = VaaniTrackerApp(config=self.config, headless=True, enable_app_mutex=False)
 
         with patch.object(app.session_notifier, "start", side_effect=RuntimeError("Simulated window creation error")):
             result = app.start()
@@ -212,7 +212,7 @@ class TestShutdownLifecycle(unittest.TestCase):
 
     def test_scenario_9_no_background_worker_remains_alive_after_successful_shutdown(self):
         """Scenario 9: No background worker remains alive after successful shutdown."""
-        app = VaaniTrackerApp(config=self.config, headless=True)
+        app = VaaniTrackerApp(config=self.config, headless=True, enable_app_mutex=False)
         started = app.start()
         self.assertTrue(started)
 
@@ -234,7 +234,7 @@ class TestShutdownLifecycle(unittest.TestCase):
 
     def test_scenario_12_pending_offline_buckets_remain_stored_in_sqlite(self):
         """Scenario 12: Pending offline buckets remain stored in SQLite."""
-        app = VaaniTrackerApp(config=self.config, headless=True)
+        app = VaaniTrackerApp(config=self.config, headless=True, enable_app_mutex=False)
         queue = app.queue
         app.auth_manager.bind_employee(1, "Test User")
         app.auth_manager.set_token("test_token")
@@ -269,7 +269,7 @@ class TestShutdownLifecycle(unittest.TestCase):
 
     def test_scenario_13_app_does_not_log_successful_shutdown_if_worker_remains_alive(self):
         """Scenario 13: Application does not log successful shutdown if worker remains alive."""
-        app = VaaniTrackerApp(config=self.config, headless=True)
+        app = VaaniTrackerApp(config=self.config, headless=True, enable_app_mutex=False)
         app.start()
 
         # Mock syncer.stop to simulate a hung worker

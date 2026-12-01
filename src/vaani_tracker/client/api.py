@@ -213,6 +213,10 @@ class VaaniApiClient:
             logger.warning(f"Network error contacting {url}: {e.reason}")
             return 0, {"error": "NETWORK_UNREACHABLE", "reason": str(e.reason)}
 
+        except (TimeoutError, OSError) as e:
+            logger.warning(f"Network timeout/socket error contacting {url}: {e}")
+            return 0, {"error": "NETWORK_UNREACHABLE", "reason": str(e)}
+
         except Exception as e:
             logger.error(f"Unexpected error contacting {url}: {e}", exc_info=True)
             return 0, {"error": "CLIENT_EXCEPTION", "message": str(e)}
@@ -267,9 +271,31 @@ class VaaniApiClient:
             policy = data.get("tracking_policy") or {}
             return True, shift, policy
 
-        elif status in (401, 403):
-            logger.warning(f"Device token revoked or unauthorized (HTTP {status})")
-            return False, ShiftInfo(status=ShiftStatus.NONE), {"revoked": True, "error": data.get("error")}
+        elif status == 401:
+            logger.warning("Device token revoked or unauthorized (HTTP 401)")
+            return False, ShiftInfo(status=ShiftStatus.NONE), {
+                "revoked": True,
+                "http_status": 401,
+                "error": data.get("error") or "UNAUTHORIZED",
+            }
+
+        elif status == 403:
+            err_code = str(data.get("error") or "FORBIDDEN").upper()
+            if err_code in ("DEVICE_REVOKED", "DEVICE_MISMATCH"):
+                logger.warning(f"Device token revoked or mismatched (HTTP 403: {err_code})")
+                return False, ShiftInfo(status=ShiftStatus.NONE), {
+                    "revoked": True,
+                    "http_status": 403,
+                    "error": err_code,
+                }
+            logger.warning(f"Desktop tracking paused by server policy (HTTP 403: {err_code})")
+            return False, ShiftInfo(status=ShiftStatus.NONE), {
+                "revoked": False,
+                "ineligible": True,
+                "http_status": 403,
+                "error": err_code,
+                "message": data.get("message") or err_code,
+            }
 
         else:
             return False, ShiftInfo(status=ShiftStatus.NONE), {"error": data.get("error", "OFFLINE")}
@@ -473,14 +499,16 @@ class VaaniApiClient:
                 error_message="Device token revoked or unauthorized.",
             )
         elif status == 403:
-            err = data.get("error") or "FORBIDDEN"
+            err = str(data.get("error") or "FORBIDDEN").upper()
             msg = data.get("message") or err
+            is_revoked = err in ("DEVICE_REVOKED", "DEVICE_MISMATCH")
             return SyncResult(
                 success=False,
                 failed_count=len(buckets),
-                is_ineligible=True,
+                is_revoked=is_revoked,
+                is_ineligible=not is_revoked,
                 http_status=403,
-                error_code=str(err),
+                error_code=err,
                 error_message=str(msg),
             )
         elif status == 429:
@@ -726,4 +754,48 @@ class VaaniApiClient:
                 if key in data:
                     extra[key] = data[key]
             return False, ShiftInfo(status=ShiftStatus.NONE), extra
+
+    def revoke_device(
+        self,
+        device_uuid: str,
+        token: str,
+        reason: str = "Unpaired by user from desktop tracker",
+    ) -> Tuple[bool, Dict[str, Any]]:
+        """Notifies backend to revoke the paired device token before local unpairing.
+
+        Endpoint: POST /api/v1/desktop-tracker/device/revoke/
+        """
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "X-Device-Token": token,
+            "X-Device-UUID": device_uuid,
+        }
+        payload = {
+            "device_uuid": device_uuid,
+            "reason": (reason or "Unpaired by user").strip()[:255],
+        }
+        status, data = self._make_request(
+            "/api/v1/desktop-tracker/device/revoke/",
+            method="POST",
+            data=payload,
+            headers=headers,
+        )
+        if status in (200, 201, 204):
+            return True, data
+        return False, {
+            "error": data.get("error") or f"HTTP_{status}",
+            "message": data.get("message") or f"Device revoke returned HTTP {status}",
+            "http_status": status,
+        }
+
+    def ping_server(self) -> Tuple[bool, int, str]:
+        """Tests backend reachability using VaaniApiClient's TLS and redirect enforcement.
+
+        Returns (reachable, http_status, message).
+        """
+        status, data = self._make_request("/api/v1/desktop-tracker/status/", method="GET")
+        if status > 0:
+            return True, status, f"Server reachable (HTTP {status})."
+        err_msg = data.get("message") or data.get("error") or "Server unreachable."
+        return False, 0, str(err_msg)
 

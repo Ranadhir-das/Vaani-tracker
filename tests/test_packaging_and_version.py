@@ -23,7 +23,7 @@ class TestCanonicalVersion:
     """Verifies that all components read version from the canonical definition."""
 
     def test_package_version_matches_constant(self):
-        assert APP_VERSION == "1.0.0"
+        assert APP_VERSION == "1.1.0"
         assert vaani_tracker.__version__ == APP_VERSION
 
     def test_api_client_default_version(self):

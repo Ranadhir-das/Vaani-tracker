@@ -3,6 +3,7 @@
 import ctypes
 import hashlib
 import logging
+from logging.handlers import RotatingFileHandler
 import os
 import signal
 import sys
@@ -364,6 +365,7 @@ class VaaniTrackerApp:
             queue=self.queue,
             auth_manager=self.auth_manager,
             state_machine=self.state_machine,
+            aggregator=self.aggregator,
         )
 
         # Initialize UI
@@ -599,10 +601,18 @@ class VaaniTrackerApp:
             console.setFormatter(formatter)
             root.addHandler(console)
 
-        # File handler
+        # Silence verbose third-party image decoders (e.g. Pillow PNG chunk debug logs)
+        logging.getLogger("PIL").setLevel(logging.WARNING)
+
+        # Bounded rotating file handler (5 MB per file, 5 backups -> max ~30 MB)
         self._file_handler = None
         try:
-            self._file_handler = logging.FileHandler(str(self.config.log_path), encoding="utf-8")
+            self._file_handler = RotatingFileHandler(
+                str(self.config.log_path),
+                maxBytes=5 * 1024 * 1024,
+                backupCount=5,
+                encoding="utf-8",
+            )
             self._file_handler.setFormatter(formatter)
             root.addHandler(self._file_handler)
         except Exception:

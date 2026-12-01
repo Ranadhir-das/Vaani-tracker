@@ -107,7 +107,7 @@ class TestMockServerFullIntegration(unittest.TestCase):
         # -------------------------------------------------------------
         # Step 2: Tracker startup
         # -------------------------------------------------------------
-        app = VaaniTrackerApp(config=self.config, headless=True)
+        app = VaaniTrackerApp(config=self.config, headless=True, enable_app_mutex=False)
         self.app = app
         # Ensure simulated user is active so machine idle does not override test state
         app.idle_detector._custom_provider = lambda: 0.0
@@ -207,7 +207,7 @@ class TestMockServerFullIntegration(unittest.TestCase):
         # Step 9: Restart and offline queue recovery
         # -------------------------------------------------------------
         # Start a brand new tracker instance pointing to the same SQLite database
-        app2 = VaaniTrackerApp(config=self.config, headless=True)
+        app2 = VaaniTrackerApp(config=self.config, headless=True, enable_app_mutex=False)
         self.app2 = app2
         app2.idle_detector._custom_provider = lambda: 0.0
         app2_started = app2.start(start_tick_thread=False)

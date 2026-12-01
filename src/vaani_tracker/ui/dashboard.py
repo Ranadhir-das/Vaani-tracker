@@ -12,13 +12,13 @@ from typing import Dict, Any, List, Optional, Tuple, Callable
 
 import tkinter as tk
 from tkinter import ttk, messagebox
-from tkinter.scrolledtext import ScrolledText
 from PIL import Image, ImageTk
 
-from ..config import TrackerConfig
+from ..config import TrackerConfig, normalize_and_validate_backend_url
 from ..constants import TrackerState, ShiftStatus, SyncStatus, APP_VERSION
 from ..core.state_machine import TrackingStateMachine
 from ..core.syncer import BackgroundSyncer
+from ..models import ShiftInfo
 from ..storage.queue import ActivityQueue
 from ..client.auth import DeviceAuthManager
 from .icons import get_asset_path, STATE_COLORS
@@ -26,22 +26,103 @@ from .summary import format_duration
 
 logger = logging.getLogger(__name__)
 
-# Color Palette (Dark Slate Theme)
-BG_DARK = "#0f172a"          # Slate 900
-BG_CARD = "#1e293b"          # Slate 800
-BG_CARD_HOVER = "#334155"    # Slate 700
-BG_SIDEBAR = "#090d16"       # Navy Dark
-TEXT_MAIN = "#f8fafc"        # Slate 50
-TEXT_MUTED = "#94a3b8"       # Slate 400
-TEXT_DARK = "#64748b"        # Slate 500
-BORDER_COLOR = "#334155"     # Slate 700
-ACCENT = "#38bdf8"           # Sky 400
-ACCENT_HOVER = "#0284c7"     # Sky 600
-COLOR_SUCCESS = "#10b981"    # Emerald 500
-COLOR_WARNING = "#f59e0b"    # Amber 500
-COLOR_DANGER = "#ef4444"     # Red 500
-COLOR_PURPLE = "#8b5cf6"     # Purple 500
-COLOR_BLUE = "#3b82f6"       # Blue 500
+# Legacy color constants (retained for backwards compatibility with ViewModel & tests)
+BG_DARK = "#0f172a"
+BG_CARD = "#1e293b"
+BG_CARD_HOVER = "#273549"
+BG_SIDEBAR = "#0b1120"
+TEXT_MAIN = "#f8fafc"
+TEXT_MUTED = "#94a3b8"
+TEXT_DARK = "#64748b"
+BORDER_COLOR = "#334155"
+ACCENT = "#4f46e5"
+ACCENT_LIGHT = "#6366f1"
+ACCENT_HOVER = "#4338ca"
+COLOR_SUCCESS = "#059669"
+COLOR_WARNING = "#d97706"
+COLOR_DANGER = "#e11d48"
+COLOR_PURPLE = "#7c3aed"
+COLOR_BLUE = "#0284c7"
+
+# Dual Theme Palettes (Light default matching Vaani CRM + Optional Dark theme)
+THEMES: Dict[str, Dict[str, str]] = {
+    "light": {
+        "bg_app": "#f4f6fb",
+        "bg_header": "#ffffff",
+        "bg_sidebar": "#ffffff",
+        "bg_card": "#ffffff",
+        "bg_card_hover": "#eef2ff",
+        "bg_input": "#f8fafc",
+        "bg_pill": "#f1f5f9",
+        "bg_subtle": "#f8fafc",
+        "border": "#e2e8f0",
+        "text_main": "#0f172a",
+        "text_muted": "#475569",
+        "text_subtle": "#64748b",
+        "accent": "#4f46e5",
+        "accent_hover": "#4338ca",
+        "accent_soft": "#eef2ff",
+        "accent_text": "#4338ca",
+        "success": "#059669",
+        "success_bg": "#ecfdf5",
+        "success_fg": "#047857",
+        "warning": "#d97706",
+        "warning_bg": "#fffbeb",
+        "warning_fg": "#b45309",
+        "danger": "#e11d48",
+        "danger_hover": "#be123c",
+        "danger_bg": "#fff1f2",
+        "danger_fg": "#be123c",
+        "purple": "#7c3aed",
+        "purple_hover": "#6d28d9",
+        "purple_bg": "#f5f3ff",
+        "purple_fg": "#6d28d9",
+        "blue": "#0284c7",
+        "blue_bg": "#eff6ff",
+        "blue_fg": "#1d4ed8",
+        "tree_selected_bg": "#e0e7ff",
+        "tree_selected_fg": "#1e1b4b",
+        "progress_track": "#e2e8f0",
+    },
+    "dark": {
+        "bg_app": "#0f172a",
+        "bg_header": "#0b1120",
+        "bg_sidebar": "#0b1120",
+        "bg_card": "#1e293b",
+        "bg_card_hover": "#273549",
+        "bg_input": "#0f172a",
+        "bg_pill": "#1e293b",
+        "bg_subtle": "#111827",
+        "border": "#334155",
+        "text_main": "#f8fafc",
+        "text_muted": "#cbd5e1",
+        "text_subtle": "#94a3b8",
+        "accent": "#6366f1",
+        "accent_hover": "#4f46e5",
+        "accent_soft": "#1e293b",
+        "accent_text": "#a5b4fc",
+        "success": "#10b981",
+        "success_bg": "#064e3b",
+        "success_fg": "#6ee7b7",
+        "warning": "#f59e0b",
+        "warning_bg": "#451a03",
+        "warning_fg": "#fcd34d",
+        "danger": "#f43f5e",
+        "danger_hover": "#e11d48",
+        "danger_bg": "#4c0519",
+        "danger_fg": "#fda4af",
+        "purple": "#8b5cf6",
+        "purple_hover": "#7c3aed",
+        "purple_bg": "#3b0764",
+        "purple_fg": "#d8b4fe",
+        "blue": "#38bdf8",
+        "blue_bg": "#172554",
+        "blue_fg": "#93c5fd",
+        "tree_selected_bg": "#312e81",
+        "tree_selected_fg": "#f8fafc",
+        "progress_track": "#0f172a",
+    },
+}
 
 
 def is_run_on_startup_enabled() -> bool:
@@ -571,6 +652,15 @@ class VaaniDashboard:
         self._is_closing = False
         self._tick_id: Optional[str] = None
         self._current_tab = "overview"
+        self._activity_subtab = "timeline"
+        self._overview_kpi_labels: Dict[str, Tuple[tk.Label, tk.Label]] = {}
+        self._overview_shift_desc_lbl: Optional[tk.Label] = None
+        self._last_rendered_shift_status: Optional[ShiftStatus] = None
+        self._meta_prefetch_in_flight = False
+
+        raw_theme = str(getattr(config, "theme", "light") or "light").strip().lower()
+        self._theme_name = raw_theme if raw_theme in THEMES else "light"
+        self.theme: Dict[str, str] = THEMES[self._theme_name]
 
         # Create or use existing Tk root
         if root is not None:
@@ -590,12 +680,45 @@ class VaaniDashboard:
         except Exception:
             self._tick_id = None
 
+    def set_theme(self, theme_name: str) -> None:
+        """Switches UI between light and dark theme, persists preference, and re-renders cleanly."""
+        target = str(theme_name or "light").strip().lower()
+        if target not in THEMES:
+            target = "light"
+        if target == self._theme_name:
+            return
+
+        self._theme_name = target
+        self.theme = THEMES[target]
+        self.config.theme = target
+        try:
+            self.config.save()
+        except Exception as e:
+            logger.debug(f"Could not persist theme preference: {e}")
+
+        self._rebuild_ui_for_theme()
+
+    def toggle_theme(self) -> None:
+        """Toggles between Light and Dark themes."""
+        next_theme = "dark" if self._theme_name == "light" else "light"
+        self.set_theme(next_theme)
+
+    def _rebuild_ui_for_theme(self) -> None:
+        """Re-applies styles and rebuilds window chrome cleanly for the active theme."""
+        active_tab = self._current_tab
+        self.root.configure(bg=self.theme["bg_app"])
+        self._setup_styles()
+        for child in self.root.winfo_children():
+            child.destroy()
+        self._create_layout(initial_tab=active_tab)
+        self._update_header_data()
+
     def _setup_window(self) -> None:
         """Configures root window geometry, title, icons, and close interception."""
         self.root.title("Vaani Desktop Tracker")
-        self.root.geometry("1020x680")
-        self.root.minsize(880, 580)
-        self.root.configure(bg=BG_DARK)
+        self.root.geometry("960x640")
+        self.root.minsize(820, 560)
+        self.root.configure(bg=self.theme["bg_app"])
 
         # Set taskbar/window icon
         ico_path = get_asset_path("vaani.ico")
@@ -609,7 +732,8 @@ class VaaniDashboard:
         self.root.protocol("WM_DELETE_WINDOW", self.hide_to_tray)
 
     def _setup_styles(self) -> None:
-        """Sets up ttk widget styling."""
+        """Sets up theme-aware ttk widget styling."""
+        t = self.theme
         self.style = ttk.Style(master=self.root)
         try:
             self.style.theme_use("clam")
@@ -619,148 +743,193 @@ class VaaniDashboard:
         # Treeview styling
         self.style.configure(
             "Treeview",
-            background=BG_CARD,
-            foreground=TEXT_MAIN,
-            fieldbackground=BG_CARD,
-            rowheight=28,
+            background=t["bg_card"],
+            foreground=t["text_main"],
+            fieldbackground=t["bg_card"],
+            rowheight=32,
             borderwidth=0,
             font=("Segoe UI", 9),
         )
         self.style.configure(
             "Treeview.Heading",
-            background=BG_DARK,
-            foreground=TEXT_MUTED,
+            background=t["bg_subtle"],
+            foreground=t["text_muted"],
             relief="flat",
-            font=("Segoe UI", 9, "bold"),
-            padding=(6, 6),
+            font=("Segoe UI", 8, "bold"),
+            padding=(10, 8),
         )
         self.style.map(
             "Treeview",
-            background=[("selected", ACCENT_HOVER)],
-            foreground=[("selected", TEXT_MAIN)],
+            background=[("selected", t["tree_selected_bg"])],
+            foreground=[("selected", t["tree_selected_fg"])],
         )
 
-    def _create_layout(self) -> None:
-        """Constructs header, sidebar, and dynamic content pane."""
+        # Combobox styling
+        self.style.configure(
+            "TCombobox",
+            fieldbackground=t["bg_input"],
+            background=t["bg_pill"],
+            foreground=t["text_main"],
+            arrowcolor=t["text_muted"],
+            bordercolor=t["border"],
+            lightcolor=t["border"],
+            darkcolor=t["border"],
+            padding=(8, 5),
+        )
+        self.style.map(
+            "TCombobox",
+            fieldbackground=[("readonly", t["bg_input"])],
+            foreground=[("readonly", t["text_main"])],
+            selectbackground=[("readonly", t["bg_input"])],
+            selectforeground=[("readonly", t["text_main"])],
+        )
+
+        # Scrollbar styling
+        self.style.configure(
+            "Vertical.TScrollbar",
+            background=t["border"],
+            troughcolor=t["bg_app"],
+            bordercolor=t["bg_app"],
+            arrowcolor=t["text_muted"],
+            relief="flat",
+        )
+
+    def _create_layout(self, initial_tab: str = "overview") -> None:
+        """Constructs header, sleek sidebar, and dynamic content pane."""
+        t = self.theme
+
         # Top Header Bar
-        self.header_frame = tk.Frame(self.root, bg=BG_DARK, height=64)
-        self.header_frame.pack(side="top", fill="x", padx=16, pady=12)
+        self.header_frame = tk.Frame(self.root, bg=t["bg_header"], height=62)
+        self.header_frame.pack(side="top", fill="x")
+
+        header_inner = tk.Frame(self.header_frame, bg=t["bg_header"])
+        header_inner.pack(fill="x", padx=18, pady=12)
+        self._header_inner = header_inner
 
         self._build_header()
 
         # Horizontal Separator
-        sep = tk.Frame(self.root, bg=BORDER_COLOR, height=1)
+        sep = tk.Frame(self.root, bg=t["border"], height=1)
         sep.pack(side="top", fill="x")
 
         # Main Body Frame (Sidebar + Content Pane)
-        self.body_frame = tk.Frame(self.root, bg=BG_DARK)
+        self.body_frame = tk.Frame(self.root, bg=t["bg_app"])
         self.body_frame.pack(side="top", fill="both", expand=True)
 
         # Left Sidebar (Nav)
-        self.sidebar_frame = tk.Frame(self.body_frame, bg=BG_SIDEBAR, width=220)
+        self.sidebar_frame = tk.Frame(self.body_frame, bg=t["bg_sidebar"], width=196)
         self.sidebar_frame.pack(side="left", fill="y")
         self.sidebar_frame.pack_propagate(False)
 
         self._build_sidebar()
 
         # Vertical Divider
-        v_sep = tk.Frame(self.body_frame, bg=BORDER_COLOR, width=1)
+        v_sep = tk.Frame(self.body_frame, bg=t["border"], width=1)
         v_sep.pack(side="left", fill="y")
 
         # Right Content View Area
-        self.content_container = tk.Frame(self.body_frame, bg=BG_DARK)
-        self.content_container.pack(side="right", fill="both", expand=True, padx=20, pady=16)
+        self.content_container = tk.Frame(self.body_frame, bg=t["bg_app"])
+        self.content_container.pack(side="right", fill="both", expand=True, padx=24, pady=20)
 
         # Show initial tab
-        self.show_view("overview")
+        self.show_view(initial_tab)
 
     def _build_header(self) -> None:
-        """Populates header with branding, live status badge, employee pill, and sync action."""
+        """Populates header with branding, theme toggle, live status badge, employee pill, and sync action."""
+        t = self.theme
+        parent = self._header_inner
+
         # Left: Brand Logo & Title
-        brand_frame = tk.Frame(self.header_frame, bg=BG_DARK)
+        brand_frame = tk.Frame(parent, bg=t["bg_header"])
         brand_frame.pack(side="left")
 
-        # Load small icon image if available
         self._header_logo_img = None
         icon_path = get_asset_path("vaani-icon.png")
         if icon_path.exists():
             try:
-                pil_img = Image.open(icon_path).resize((36, 36), Image.Resampling.LANCZOS)
+                pil_img = Image.open(icon_path).resize((32, 32), Image.Resampling.LANCZOS)
                 self._header_logo_img = ImageTk.PhotoImage(pil_img, master=self.root)
-                lbl_icon = tk.Label(brand_frame, image=self._header_logo_img, bg=BG_DARK)
+                lbl_icon = tk.Label(brand_frame, image=self._header_logo_img, bg=t["bg_header"])
                 lbl_icon.pack(side="left", padx=(0, 10))
             except Exception:
                 pass
 
-        title_frame = tk.Frame(brand_frame, bg=BG_DARK)
+        title_frame = tk.Frame(brand_frame, bg=t["bg_header"])
         title_frame.pack(side="left")
 
-        lbl_title = tk.Label(
+        tk.Label(
             title_frame,
             text="VAANI TRACKER",
-            font=("Segoe UI", 13, "bold"),
-            fg=TEXT_MAIN,
-            bg=BG_DARK,
-        )
-        lbl_title.pack(anchor="w")
+            font=("Segoe UI", 12, "bold"),
+            fg=t["text_main"],
+            bg=t["bg_header"],
+        ).pack(anchor="w")
 
-        lbl_version = tk.Label(
+        tk.Label(
             title_frame,
-            text=f"v{APP_VERSION} · Enterprise Desktop Client",
+            text=f"v{APP_VERSION} · Workspace",
             font=("Segoe UI", 8),
-            fg=TEXT_MUTED,
-            bg=BG_DARK,
-        )
-        lbl_version.pack(anchor="w")
+            fg=t["text_subtle"],
+            bg=t["bg_header"],
+        ).pack(anchor="w")
 
-        # Right: Live State Pill, Employee Pill, and Sync Action
-        actions_frame = tk.Frame(self.header_frame, bg=BG_DARK)
+        # Right: Sync Badge, Sync Button, State Pill, Employee Pill, Theme Toggle
+        actions_frame = tk.Frame(parent, bg=t["bg_header"])
         actions_frame.pack(side="right")
 
         # Sync Status Badge
         self.lbl_sync_badge = tk.Label(
             actions_frame,
-            text="☁ All synced",
-            font=("Segoe UI", 9),
-            fg=COLOR_SUCCESS,
-            bg=BG_CARD,
+            text="● Synced",
+            font=("Segoe UI", 8, "bold"),
+            fg=t["success_fg"],
+            bg=t["success_bg"],
             padx=10,
-            pady=4,
+            pady=5,
         )
-        self.lbl_sync_badge.pack(side="left", padx=6)
+        self.lbl_sync_badge.pack(side="left", padx=(0, 6))
 
         # "Sync Now" button
         self.btn_sync_now = tk.Button(
             actions_frame,
-            text="🔄 Sync Now",
-            font=("Segoe UI", 9, "bold"),
-            bg=BG_CARD,
-            fg=ACCENT,
-            activebackground=BG_CARD_HOVER,
-            activeforeground=TEXT_MAIN,
+            text="↻ Sync",
+            font=("Segoe UI", 8, "bold"),
+            bg=t["bg_pill"],
+            fg=t["accent_text"],
+            activebackground=t["bg_card_hover"],
+            activeforeground=t["text_main"],
             relief="flat",
             bd=0,
-            padx=10,
+            highlightbackground=t["border"],
+            highlightthickness=1,
+            padx=11,
             pady=4,
             cursor="hand2",
             command=self._on_sync_now_click,
         )
-        self.btn_sync_now.pack(side="left", padx=6)
+        self.btn_sync_now.pack(side="left", padx=(0, 6))
 
         # State Pill
-        self.state_pill_frame = tk.Frame(actions_frame, bg=BG_CARD, padx=10, pady=4)
-        self.state_pill_frame.pack(side="left", padx=6)
+        self.state_pill_frame = tk.Frame(
+            actions_frame,
+            bg=t["bg_pill"],
+            padx=10,
+            pady=4,
+            highlightbackground=t["border"],
+            highlightthickness=1,
+        )
+        self.state_pill_frame.pack(side="left", padx=(0, 6))
 
-        self.state_canvas = tk.Canvas(self.state_pill_frame, width=12, height=12, bg=BG_CARD, highlightthickness=0)
+        self.state_canvas = tk.Canvas(self.state_pill_frame, width=10, height=10, bg=t["bg_pill"], highlightthickness=0)
         self.state_canvas.pack(side="left", padx=(0, 6))
-        self.state_dot = self.state_canvas.create_oval(1, 1, 11, 11, fill=COLOR_SUCCESS, outline="")
+        self.state_dot = self.state_canvas.create_oval(1, 1, 9, 9, fill=t["success"], outline="")
 
         self.lbl_state_text = tk.Label(
             self.state_pill_frame,
             text="ACTIVE",
-            font=("Segoe UI", 9, "bold"),
-            fg=TEXT_MAIN,
-            bg=BG_CARD,
+            font=("Segoe UI", 8, "bold"),
+            fg=t["text_main"],
+            bg=t["bg_pill"],
         )
         self.lbl_state_text.pack(side="left")
 
@@ -768,70 +937,161 @@ class VaaniDashboard:
         emp_header = self.vm.get_header_data()
         self.lbl_emp_pill = tk.Label(
             actions_frame,
-            text=f"👤 {emp_header['employee_name']} (#{emp_header['employee_id']})",
-            font=("Segoe UI", 9),
-            fg=TEXT_MAIN,
-            bg=BG_CARD,
+            text=f"{emp_header['employee_name']} (#{emp_header['employee_id']})",
+            font=("Segoe UI", 8, "bold"),
+            fg=t["text_main"],
+            bg=t["bg_pill"],
+            padx=10,
+            pady=5,
+        )
+        self.lbl_emp_pill.pack(side="left", padx=(0, 6))
+
+        # Light / Dark Theme Toggle Pill (matching Vaani CRM header)
+        toggle_label = "☾ Dark" if self._theme_name == "light" else "☀ Light"
+        self.btn_theme_toggle = tk.Button(
+            actions_frame,
+            text=toggle_label,
+            font=("Segoe UI", 8, "bold"),
+            bg=t["bg_pill"],
+            fg=t["text_main"],
+            activebackground=t["bg_card_hover"],
+            activeforeground=t["text_main"],
+            relief="flat",
+            bd=0,
+            highlightbackground=t["border"],
+            highlightthickness=1,
             padx=10,
             pady=4,
+            cursor="hand2",
+            command=self.toggle_theme,
         )
-        self.lbl_emp_pill.pack(side="left", padx=6)
+        self.btn_theme_toggle.pack(side="left")
 
     def _build_sidebar(self) -> None:
-        """Constructs left navigation bar with 8 tabs."""
-        lbl_nav = tk.Label(
+        """Constructs sleek left navigation bar with only the 4 essential views."""
+        t = self.theme
+
+        tk.Label(
             self.sidebar_frame,
-            text="NAVIGATION",
+            text="WORKSPACE",
             font=("Segoe UI", 8, "bold"),
-            fg=TEXT_DARK,
-            bg=BG_SIDEBAR,
+            fg=t["text_subtle"],
+            bg=t["bg_sidebar"],
             padx=16,
-            pady=12,
-        )
-        lbl_nav.pack(anchor="w")
+            pady=14,
+        ).pack(anchor="w")
 
         nav_items = [
-            ("overview", "📊 Overview"),
-            ("timeline", "⏱️ Activity Timeline"),
-            ("apps", "💻 App Usage"),
-            ("device", "🖥️ Device & Account"),
-            ("settings", "⚙️ Settings"),
-            ("privacy", "🛡️ Privacy & Rights"),
-            ("diagnostics", "🔍 Diagnostics & Logs"),
-            ("about", "ℹ️ About Vaani"),
+            ("overview", "Overview"),
+            ("activity", "Activity"),
+            ("account", "Account"),
+            ("settings", "Settings"),
         ]
 
         self.nav_buttons: Dict[str, tk.Button] = {}
+        self._nav_indicators: Dict[str, tk.Frame] = {}
+
         for tab_id, label in nav_items:
+            row = tk.Frame(self.sidebar_frame, bg=t["bg_sidebar"])
+            row.pack(fill="x", pady=2, padx=10)
+
+            indicator = tk.Frame(row, bg=t["bg_sidebar"], width=3)
+            indicator.pack(side="left", fill="y")
+
             btn = tk.Button(
-                self.sidebar_frame,
+                row,
                 text=label,
                 font=("Segoe UI", 9),
-                fg=TEXT_MUTED,
-                bg=BG_SIDEBAR,
-                activebackground=BG_CARD,
-                activeforeground=TEXT_MAIN,
+                fg=t["text_muted"],
+                bg=t["bg_sidebar"],
+                activebackground=t["accent_soft"],
+                activeforeground=t["accent_text"],
                 relief="flat",
                 bd=0,
                 anchor="w",
-                padx=16,
+                padx=12,
                 pady=10,
                 cursor="hand2",
-                command=lambda t=tab_id: self.show_view(t),
+                command=lambda tab=tab_id: self.show_view(tab),
             )
-            btn.pack(fill="x")
+            btn.pack(side="left", fill="x", expand=True)
+
+            def _on_enter(_e, b=btn, tab=tab_id):
+                if self._current_tab != tab:
+                    b.configure(bg=self.theme["bg_card_hover"], fg=self.theme["text_main"])
+
+            def _on_leave(_e, b=btn, tab=tab_id):
+                if self._current_tab != tab:
+                    b.configure(bg=self.theme["bg_sidebar"], fg=self.theme["text_muted"])
+
+            btn.bind("<Enter>", _on_enter)
+            btn.bind("<Leave>", _on_leave)
+
             self.nav_buttons[tab_id] = btn
+            self._nav_indicators[tab_id] = indicator
+
+        # Compact footer at bottom of sidebar
+        footer = tk.Frame(self.sidebar_frame, bg=t["bg_sidebar"], padx=14, pady=14)
+        footer.pack(side="bottom", fill="x")
+
+        tk.Frame(footer, bg=t["border"], height=1).pack(fill="x", pady=(0, 10))
+
+        tk.Label(
+            footer,
+            text=f"Vaani Tracker v{APP_VERSION}",
+            font=("Segoe UI", 8, "bold"),
+            fg=t["text_muted"],
+            bg=t["bg_sidebar"],
+        ).pack(anchor="w")
+
+        btn_web = tk.Label(
+            footer,
+            text="vaaniapp.co.in ↗",
+            font=("Segoe UI", 8),
+            fg=t["accent_text"],
+            bg=t["bg_sidebar"],
+            cursor="hand2",
+        )
+        btn_web.pack(anchor="w", pady=(2, 0))
+        btn_web.bind("<Button-1>", lambda _e: self._on_visit_website())
 
     def show_view(self, tab_id: str) -> None:
         """Switches active navigation tab and displays the selected view."""
-        self._current_tab = tab_id
+        t = self.theme
 
-        # Update button visual active state
-        for t, btn in self.nav_buttons.items():
-            if t == tab_id:
-                btn.configure(bg=BG_CARD, fg=ACCENT, font=("Segoe UI", 9, "bold"))
+        # Map legacy tab names cleanly for backwards compatibility
+        alias_map = {
+            "timeline": ("activity", "timeline"),
+            "apps": ("activity", "apps"),
+            "device": ("account", None),
+            "privacy": ("overview", None),
+            "about": ("overview", None),
+            "diagnostics": ("settings", None),
+        }
+        if tab_id in alias_map:
+            canonical, sub = alias_map[tab_id]
+            tab_id = canonical
+            if sub:
+                self._activity_subtab = sub
+
+        if tab_id not in self.nav_buttons:
+            tab_id = "overview"
+
+        self._current_tab = tab_id
+        self._overview_kpi_labels = {}
+        self._overview_shift_desc_lbl = None
+
+        # Update button visual active state & indicator stripe
+        for tab_key, btn in self.nav_buttons.items():
+            ind = self._nav_indicators.get(tab_key)
+            if tab_key == tab_id:
+                btn.configure(bg=t["accent_soft"], fg=t["accent_text"], font=("Segoe UI", 9, "bold"))
+                if ind:
+                    ind.configure(bg=t["accent"])
             else:
-                btn.configure(bg=BG_SIDEBAR, fg=TEXT_MUTED, font=("Segoe UI", 9))
+                btn.configure(bg=t["bg_sidebar"], fg=t["text_muted"], font=("Segoe UI", 9))
+                if ind:
+                    ind.configure(bg=t["bg_sidebar"])
 
         # Clear content container
         for child in self.content_container.winfo_children():
@@ -840,114 +1100,215 @@ class VaaniDashboard:
         # Render selected view
         if tab_id == "overview":
             self._render_overview_view()
-        elif tab_id == "timeline":
-            self._render_timeline_view()
-        elif tab_id == "apps":
-            self._render_apps_view()
-        elif tab_id == "device":
+        elif tab_id == "activity":
+            self._render_activity_view()
+        elif tab_id == "account":
             self._render_device_view()
         elif tab_id == "settings":
             self._render_settings_view()
-        elif tab_id == "privacy":
-            self._render_privacy_view()
-        elif tab_id == "diagnostics":
-            self._render_diagnostics_view()
-        elif tab_id == "about":
-            self._render_about_view()
 
     # --------------------------------------------------------------------------
     # VIEW: OVERVIEW
     # --------------------------------------------------------------------------
     def _render_overview_view(self) -> None:
-        header = tk.Label(
-            self.content_container,
+        t = self.theme
+
+        title_row = tk.Frame(self.content_container, bg=t["bg_app"])
+        title_row.pack(fill="x", pady=(0, 12))
+
+        tk.Label(
+            title_row,
             text="Today's Shift Overview",
-            font=("Segoe UI", 16, "bold"),
-            fg=TEXT_MAIN,
-            bg=BG_DARK,
-        )
-        header.pack(anchor="w", pady=(0, 14))
+            font=("Segoe UI", 15, "bold"),
+            fg=t["text_main"],
+            bg=t["bg_app"],
+        ).pack(side="left")
+
+        local_date_str = datetime.now().strftime("%a, %d %b %Y")
+        tk.Label(
+            title_row,
+            text=local_date_str,
+            font=("Segoe UI", 9),
+            fg=t["text_muted"],
+            bg=t["bg_app"],
+        ).pack(side="right", pady=(4, 0))
 
         # Shift & Attendance Controls Card
         self._render_shift_controls_card()
 
-        # KPI Cards (3 cols x 2 rows)
-        cards_grid = tk.Frame(self.content_container, bg=BG_DARK)
-        cards_grid.pack(fill="x", pady=(0, 16))
+        # 4 Essential Metric Cards (Active, Idle, Break, Sync Queue)
+        cards_grid = tk.Frame(self.content_container, bg=t["bg_app"])
+        cards_grid.pack(fill="x", pady=(0, 14))
 
-        cards = self.vm.get_kpi_cards()
-        for idx, card in enumerate(cards):
-            col = idx % 3
-            row = idx // 3
+        all_cards = self.vm.get_kpi_cards()
+        essential_titles = ("Active Work Time", "Idle Time", "Break Time", "Sync Queue")
+        cards_by_title = {c["title"]: c for c in all_cards}
+        essential_cards = [cards_by_title[title] for title in essential_titles if title in cards_by_title]
+        accent_map = {
+            "Active Work Time": t["success"],
+            "Idle Time": t["warning"],
+            "Break Time": t["purple"],
+            "Sync Queue": t["accent"],
+        }
 
-            card_box = tk.Frame(cards_grid, bg=BG_CARD, padx=16, pady=14, relief="flat", highlightbackground=BORDER_COLOR, highlightthickness=1)
-            card_box.grid(row=row, column=col, sticky="nsew", padx=6, pady=6)
-            cards_grid.grid_columnconfigure(col, weight=1)
+        for col, card in enumerate(essential_cards):
+            outer = tk.Frame(
+                cards_grid,
+                bg=t["bg_card"],
+                highlightbackground=t["border"],
+                highlightthickness=1,
+            )
+            outer.grid(
+                row=0,
+                column=col,
+                sticky="nsew",
+                padx=(0 if col == 0 else 5, 0 if col == len(essential_cards) - 1 else 5),
+            )
+            cards_grid.grid_columnconfigure(col, weight=1, uniform="kpi")
 
-            # Icon & Title
-            top_f = tk.Frame(card_box, bg=BG_CARD)
-            top_f.pack(fill="x")
+            bar_color = accent_map.get(card["title"], card["color"])
+            tk.Frame(outer, bg=bar_color, height=3).pack(fill="x")
 
-            lbl_icon = tk.Label(top_f, text=card["icon"], font=("Segoe UI", 12), fg=card["color"], bg=BG_CARD)
-            lbl_icon.pack(side="left")
+            body = tk.Frame(outer, bg=t["bg_card"], padx=14, pady=12)
+            body.pack(fill="both", expand=True)
 
-            lbl_t = tk.Label(top_f, text=card["title"], font=("Segoe UI", 9, "bold"), fg=TEXT_MUTED, bg=BG_CARD)
-            lbl_t.pack(side="left", padx=6)
+            tk.Label(
+                body,
+                text=card["title"].upper(),
+                font=("Segoe UI", 7, "bold"),
+                fg=t["text_subtle"],
+                bg=t["bg_card"],
+            ).pack(anchor="w")
 
-            # Big Value
-            lbl_val = tk.Label(card_box, text=card["value"], font=("Segoe UI", 18, "bold"), fg=TEXT_MAIN, bg=BG_CARD)
+            lbl_val = tk.Label(body, text=card["value"], font=("Segoe UI", 18, "bold"), fg=t["text_main"], bg=t["bg_card"])
             lbl_val.pack(anchor="w", pady=(6, 2))
 
-            # Subtext
-            lbl_sub = tk.Label(card_box, text=card["subtext"], font=("Segoe UI", 8), fg=TEXT_DARK, bg=BG_CARD)
+            lbl_sub = tk.Label(body, text=card["subtext"], font=("Segoe UI", 8), fg=t["text_subtle"], bg=t["bg_card"])
             lbl_sub.pack(anchor="w")
 
-        # Employee Privacy Assurance Banner
-        banner = tk.Frame(self.content_container, bg=BG_CARD, padx=16, pady=12, highlightbackground=BORDER_COLOR, highlightthickness=1)
-        banner.pack(fill="x", pady=(8, 16))
+            self._overview_kpi_labels[card["title"]] = (lbl_val, lbl_sub)
 
-        b_icon = tk.Label(banner, text="🔒", font=("Segoe UI", 14), bg=BG_CARD)
-        b_icon.pack(side="left", padx=(0, 10))
+        # Recent Activity Card (Last 5 Intervals)
+        snap_hdr = tk.Frame(self.content_container, bg=t["bg_app"])
+        snap_hdr.pack(fill="x", pady=(4, 6))
 
-        b_text = tk.Label(
-            banner,
-            text="Employee Privacy Protected: Vaani Tracker logs only active work duration and foreground process names.\n"
-                 "No keystrokes, screenshots, clipboard contents, or browser URLs are ever recorded.",
-            font=("Segoe UI", 9),
-            fg=TEXT_MUTED,
-            bg=BG_CARD,
-            justify="left",
+        tk.Label(
+            snap_hdr,
+            text="Recent Activity",
+            font=("Segoe UI", 11, "bold"),
+            fg=t["text_main"],
+            bg=t["bg_app"],
+        ).pack(side="left")
+
+        btn_view_all = tk.Label(
+            snap_hdr,
+            text="View full timeline →",
+            font=("Segoe UI", 8, "bold"),
+            fg=t["accent_text"],
+            bg=t["bg_app"],
+            cursor="hand2",
         )
-        b_text.pack(side="left")
-
-        # Quick Snapshot of Recent Intervals
-        snap_lbl = tk.Label(self.content_container, text="Recent Activity Snapshots (Last 5 Minutes)", font=("Segoe UI", 11, "bold"), fg=TEXT_MAIN, bg=BG_DARK)
-        snap_lbl.pack(anchor="w", pady=(8, 6))
+        btn_view_all.pack(side="right", pady=(3, 0))
+        btn_view_all.bind("<Button-1>", lambda _e: self.show_view("activity"))
 
         recent_intervals = self.vm.get_timeline_intervals(limit=5)
+        recent_box = tk.Frame(
+            self.content_container,
+            bg=t["bg_card"],
+            padx=14,
+            pady=8,
+            highlightbackground=t["border"],
+            highlightthickness=1,
+        )
+        recent_box.pack(fill="both", expand=True, pady=(0, 12))
+
         if not recent_intervals:
-            lbl_empty = tk.Label(self.content_container, text="No activity buckets recorded yet today.", font=("Segoe UI", 9), fg=TEXT_DARK, bg=BG_DARK)
-            lbl_empty.pack(anchor="w", pady=4)
+            tk.Label(
+                recent_box,
+                text="No activity buckets recorded yet today. Start your shift to begin tracking.",
+                font=("Segoe UI", 9),
+                fg=t["text_subtle"],
+                bg=t["bg_card"],
+                pady=18,
+            ).pack()
         else:
-            for item in recent_intervals:
-                row_f = tk.Frame(self.content_container, bg=BG_CARD, padx=12, pady=6)
-                row_f.pack(fill="x", pady=2)
+            for idx, item in enumerate(recent_intervals):
+                if idx > 0:
+                    tk.Frame(recent_box, bg=t["border"], height=1).pack(fill="x", pady=2)
 
-                lbl_time = tk.Label(row_f, text=item["time_range"], font=("Segoe UI", 9, "bold"), fg=ACCENT, bg=BG_CARD, width=18, anchor="w")
-                lbl_time.pack(side="left")
+                row_f = tk.Frame(recent_box, bg=t["bg_card"], pady=5)
+                row_f.pack(fill="x")
 
-                badge_col = COLOR_SUCCESS if item["state"] == "ACTIVE" else COLOR_WARNING
-                lbl_st = tk.Label(row_f, text=item["state"], font=("Segoe UI", 8, "bold"), fg=badge_col, bg=BG_DARK, padx=6, pady=1)
-                lbl_st.pack(side="left", padx=8)
+                tk.Label(row_f, text=item["time_range"], font=("Consolas", 9), fg=t["accent_text"], bg=t["bg_card"], width=18, anchor="w").pack(side="left")
 
-                lbl_dur = tk.Label(row_f, text=f"Active: {item['active_str']} · Idle: {item['idle_str']}", font=("Segoe UI", 9), fg=TEXT_MUTED, bg=BG_CARD)
-                lbl_dur.pack(side="left", padx=8)
+                if item["state"] == "ACTIVE":
+                    badge_fg, badge_bg = t["success_fg"], t["success_bg"]
+                elif item["state"] == "PAUSED":
+                    badge_fg, badge_bg = t["purple_fg"], t["purple_bg"]
+                else:
+                    badge_fg, badge_bg = t["warning_fg"], t["warning_bg"]
 
-                lbl_app = tk.Label(row_f, text=f"App: {item['top_app']}", font=("Segoe UI", 9), fg=TEXT_MAIN, bg=BG_CARD)
-                lbl_app.pack(side="right")
+                tk.Label(row_f, text=item["state"], font=("Segoe UI", 7, "bold"), fg=badge_fg, bg=badge_bg, padx=7, pady=2).pack(side="left", padx=8)
 
-    def _safe_get_shift_metadata(self, refresh: bool = False) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-        """Safely retrieves shift metadata even when view-model is mocked or offline."""
+                tk.Label(row_f, text=f"Active {item['active_str']}  ·  Idle {item['idle_str']}", font=("Segoe UI", 9), fg=t["text_muted"], bg=t["bg_card"]).pack(side="left", padx=8)
+
+                tk.Label(row_f, text=item["top_app"], font=("Segoe UI", 9, "bold"), fg=t["text_main"], bg=t["bg_card"]).pack(side="right")
+
+        # Concise Privacy Guarantee Strip
+        banner = tk.Frame(
+            self.content_container,
+            bg=t["bg_subtle"],
+            padx=12,
+            pady=8,
+            highlightbackground=t["border"],
+            highlightthickness=1,
+        )
+        banner.pack(fill="x")
+
+        tk.Label(
+            banner,
+            text="Privacy Protected · Records only active/idle duration and foreground app names (.exe). No screenshots, keystrokes, or URLs.",
+            font=("Segoe UI", 8),
+            fg=t["text_muted"],
+            bg=t["bg_subtle"],
+            anchor="w",
+        ).pack(fill="x")
+
+    def _prefetch_shift_metadata_async(self) -> None:
+        """Fetches shift categories and break reasons off the Tk main thread so startup never freezes."""
+        if self._meta_prefetch_in_flight or self._is_closed or self._is_closing:
+            return
+        self._meta_prefetch_in_flight = True
+
+        def _worker():
+            try:
+                cats, breaks = self._safe_get_shift_metadata(refresh=True)
+                if (cats or breaks) and not self._is_closed and not self._is_closing and hasattr(self, "root") and self.root:
+                    def _apply():
+                        if not self._is_closed and not self._is_closing and self._current_tab == "overview":
+                            self.show_view("overview")
+                    try:
+                        self.root.after(0, _apply)
+                    except Exception:
+                        pass
+            finally:
+                self._meta_prefetch_in_flight = False
+
+        threading.Thread(target=_worker, daemon=True, name="ShiftMetaPrefetchWorker").start()
+
+    def _safe_get_shift_metadata(
+        self, refresh: bool = False, non_blocking: bool = False
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """Safely retrieves shift metadata without ever freezing the Tk main thread when non_blocking=True."""
+        if non_blocking and not refresh and isinstance(DashboardViewModel, type) and isinstance(self.vm, DashboardViewModel):
+            cached_cats = list(getattr(self.vm, "_cached_categories", []) or [])
+            cached_breaks = list(getattr(self.vm, "_cached_break_reasons", []) or [])
+            if cached_cats or cached_breaks:
+                return cached_cats, cached_breaks
+            # Cache empty: trigger background fetch and return immediately so UI renders in <100ms
+            self._prefetch_shift_metadata_async()
+            return [], []
+
         try:
             try:
                 res = self.vm.get_shift_metadata(refresh=refresh)
@@ -963,83 +1324,84 @@ class VaaniDashboard:
 
     def _render_shift_controls_card(self) -> None:
         """Renders interactive Shift Controls according to authoritative CRM shift status."""
+        t = self.theme
         shift = self.state_machine.shift_info
         status = shift.status
+        self._last_rendered_shift_status = status
 
         card = tk.Frame(
             self.content_container,
-            bg=BG_CARD,
+            bg=t["bg_card"],
             padx=16,
             pady=14,
             relief="flat",
-            highlightbackground=BORDER_COLOR,
+            highlightbackground=t["border"],
             highlightthickness=1,
         )
-        card.pack(fill="x", pady=(0, 16))
+        card.pack(fill="x", pady=(0, 14))
 
         # Top row: Section title & status pill
-        top_row = tk.Frame(card, bg=BG_CARD)
+        top_row = tk.Frame(card, bg=t["bg_card"])
         top_row.pack(fill="x", pady=(0, 10))
 
-        lbl_section = tk.Label(
+        tk.Label(
             top_row,
-            text="⏱ Shift & Attendance Controls",
+            text="Shift & Attendance",
             font=("Segoe UI", 11, "bold"),
-            fg=TEXT_MAIN,
-            bg=BG_CARD,
-        )
-        lbl_section.pack(side="left")
+            fg=t["text_main"],
+            bg=t["bg_card"],
+        ).pack(side="left")
 
         # Status badge color and text
         if status == ShiftStatus.ACTIVE:
-            status_text = "● ACTIVE WORK SESSION"
-            status_bg = "#064E3B"
-            status_fg = "#34D399"
+            status_text = "● ACTIVE SHIFT"
+            status_bg = t["success_bg"]
+            status_fg = t["success_fg"]
         elif status == ShiftStatus.PAUSED:
             brk = shift.current_break_name or "Break"
             status_text = f"⏸ ON BREAK ({brk.upper()})"
-            status_bg = "#4C1D95"
-            status_fg = "#C084FC"
+            status_bg = t["purple_bg"]
+            status_fg = t["purple_fg"]
         elif status == ShiftStatus.COMPLETED:
-            status_text = "✓ SHIFT COMPLETED TODAY"
-            status_bg = "#1E3A8A"
-            status_fg = "#93C5FD"
+            status_text = "✓ SHIFT COMPLETED"
+            status_bg = t["blue_bg"]
+            status_fg = t["blue_fg"]
         else:
-            status_text = "○ SHIFT NOT STARTED"
-            status_bg = "#374151"
-            status_fg = "#9CA3AF"
+            status_text = "○ NOT STARTED"
+            status_bg = t["bg_pill"]
+            status_fg = t["text_muted"]
 
-        lbl_status_pill = tk.Label(
+        tk.Label(
             top_row,
             text=status_text,
-            font=("Segoe UI", 9, "bold"),
+            font=("Segoe UI", 8, "bold"),
             fg=status_fg,
             bg=status_bg,
             padx=10,
             pady=3,
-        )
-        lbl_status_pill.pack(side="right")
+        ).pack(side="right")
 
         # Controls & Action row
-        action_row = tk.Frame(card, bg=BG_CARD)
-        action_row.pack(fill="x", pady=(4, 0))
+        action_row = tk.Frame(card, bg=t["bg_card"])
+        action_row.pack(fill="x", pady=(2, 0))
 
         if status == ShiftStatus.ACTIVE:
             cat_display = shift.current_category_name or "General Work"
             lbl_desc = tk.Label(
                 action_row,
-                text=f"Current Category: {cat_display}  ·  Net Work: {format_duration(shift.net_seconds)}",
+                text=f"Category: {cat_display}  ·  Net Work: {format_duration(shift.net_seconds)}",
                 font=("Segoe UI", 9),
-                fg=TEXT_MUTED,
-                bg=BG_CARD,
+                fg=t["text_muted"],
+                bg=t["bg_card"],
             )
             lbl_desc.pack(side="left")
+            self._overview_shift_desc_lbl = lbl_desc
 
-            btn_frame = tk.Frame(action_row, bg=BG_CARD)
+            btn_frame = tk.Frame(action_row, bg=t["bg_card"])
             btn_frame.pack(side="right")
 
             # Break reason selector (dynamic from CRM shift metadata; never uses hardcoded fallback IDs)
-            cats, breaks = self._safe_get_shift_metadata()
+            cats, breaks = self._safe_get_shift_metadata(non_blocking=True)
             valid_breaks = [
                 b for b in breaks
                 if isinstance(b, dict) and b.get("name") and b.get("id") is not None
@@ -1054,7 +1416,7 @@ class VaaniDashboard:
                 break_names = [str(b["name"]) for b in valid_breaks]
                 default_brk = break_names[0]
             else:
-                break_names = ["Unavailable (Sync Metadata)"]
+                break_names = ["Select Break..."]
                 default_brk = break_names[0]
             self._var_selected_break = tk.StringVar(master=self.root, value=default_brk)
 
@@ -1069,16 +1431,16 @@ class VaaniDashboard:
 
             self.btn_take_break = tk.Button(
                 btn_frame,
-                text="☕ Take Break",
+                text="⏸ Take Break",
                 font=("Segoe UI", 9, "bold"),
-                bg="#6D28D9",
+                bg=t["purple"],
                 fg="#FFFFFF",
-                activebackground="#7C3AED",
+                activebackground=t["purple_hover"],
                 activeforeground="#FFFFFF",
                 relief="flat",
                 bd=0,
                 padx=12,
-                pady=5,
+                pady=6,
                 cursor="hand2",
                 command=self._on_take_break_click,
             )
@@ -1086,16 +1448,16 @@ class VaaniDashboard:
 
             self.btn_end_shift = tk.Button(
                 btn_frame,
-                text="⏹ End Shift",
+                text="■ End Shift",
                 font=("Segoe UI", 9, "bold"),
-                bg="#DC2626",
+                bg=t["danger"],
                 fg="#FFFFFF",
-                activebackground="#EF4444",
+                activebackground=t["danger_hover"],
                 activeforeground="#FFFFFF",
                 relief="flat",
                 bd=0,
                 padx=12,
-                pady=5,
+                pady=6,
                 cursor="hand2",
                 command=self._on_end_shift_click,
             )
@@ -1105,28 +1467,29 @@ class VaaniDashboard:
             brk_display = shift.current_break_name or "Break"
             lbl_desc = tk.Label(
                 action_row,
-                text=f"Shift is paused on {brk_display}.  ·  Elapsed Break: {format_duration(shift.break_seconds)}",
+                text=f"Paused on {brk_display}  ·  Break Time: {format_duration(shift.break_seconds)}",
                 font=("Segoe UI", 9),
-                fg=TEXT_MUTED,
-                bg=BG_CARD,
+                fg=t["text_muted"],
+                bg=t["bg_card"],
             )
             lbl_desc.pack(side="left")
+            self._overview_shift_desc_lbl = lbl_desc
 
-            btn_frame = tk.Frame(action_row, bg=BG_CARD)
+            btn_frame = tk.Frame(action_row, bg=t["bg_card"])
             btn_frame.pack(side="right")
 
             self.btn_resume_shift = tk.Button(
                 btn_frame,
                 text="▶ Resume Shift",
                 font=("Segoe UI", 9, "bold"),
-                bg="#059669",
+                bg=t["success"],
                 fg="#FFFFFF",
-                activebackground="#10B981",
+                activebackground="#047857",
                 activeforeground="#FFFFFF",
                 relief="flat",
                 bd=0,
                 padx=14,
-                pady=5,
+                pady=6,
                 cursor="hand2",
                 command=self._on_resume_shift_click,
             )
@@ -1134,16 +1497,16 @@ class VaaniDashboard:
 
             self.btn_end_shift = tk.Button(
                 btn_frame,
-                text="⏹ End Shift",
+                text="■ End Shift",
                 font=("Segoe UI", 9, "bold"),
-                bg="#DC2626",
+                bg=t["danger"],
                 fg="#FFFFFF",
-                activebackground="#EF4444",
+                activebackground=t["danger_hover"],
                 activeforeground="#FFFFFF",
                 relief="flat",
                 bd=0,
                 padx=12,
-                pady=5,
+                pady=6,
                 cursor="hand2",
                 command=self._on_end_shift_click,
             )
@@ -1152,28 +1515,29 @@ class VaaniDashboard:
         elif status == ShiftStatus.COMPLETED:
             lbl_desc = tk.Label(
                 action_row,
-                text=f"Completed today's shift.  ·  Total Net Work: {format_duration(shift.net_seconds)}  ·  Breaks: {format_duration(shift.break_seconds)}",
+                text=f"Completed today's shift  ·  Net Work: {format_duration(shift.net_seconds)}  ·  Breaks: {format_duration(shift.break_seconds)}",
                 font=("Segoe UI", 9),
-                fg=TEXT_MUTED,
-                bg=BG_CARD,
+                fg=t["text_muted"],
+                bg=t["bg_card"],
             )
             lbl_desc.pack(side="left")
+            self._overview_shift_desc_lbl = lbl_desc
 
-            btn_frame = tk.Frame(action_row, bg=BG_CARD)
+            btn_frame = tk.Frame(action_row, bg=t["bg_card"])
             btn_frame.pack(side="right")
 
             self.btn_start_new = tk.Button(
                 btn_frame,
                 text="▶ Start New Session",
                 font=("Segoe UI", 9, "bold"),
-                bg=ACCENT,
+                bg=t["accent"],
                 fg="#FFFFFF",
-                activebackground=ACCENT_HOVER,
+                activebackground=t["accent_hover"],
                 activeforeground="#FFFFFF",
                 relief="flat",
                 bd=0,
                 padx=14,
-                pady=5,
+                pady=6,
                 cursor="hand2",
                 command=self._on_start_shift_click,
             )
@@ -1183,20 +1547,26 @@ class VaaniDashboard:
             # Shift NOT started / None
             lbl_desc = tk.Label(
                 action_row,
-                text="Select work category and click Start Shift to begin attendance tracking:",
+                text="Choose work category and start your shift to begin tracking.",
                 font=("Segoe UI", 9),
-                fg=TEXT_MUTED,
-                bg=BG_CARD,
+                fg=t["text_muted"],
+                bg=t["bg_card"],
             )
             lbl_desc.pack(side="left")
 
-            btn_frame = tk.Frame(action_row, bg=BG_CARD)
+            btn_frame = tk.Frame(action_row, bg=t["bg_card"])
             btn_frame.pack(side="right")
 
-            cats, breaks = self._safe_get_shift_metadata()
-            cat_names = [c["name"] for c in cats] if cats else ["Calling / Inbound", "Back Office / Ops"]
-            self._var_selected_cat = tk.StringVar(master=self.root, value=cat_names[0] if cat_names else "Calling / Inbound")
-            self._cats_map = {c["name"]: c["id"] for c in cats} if cats else {"Calling / Inbound": 1, "Back Office / Ops": 2}
+            cats, _ = self._safe_get_shift_metadata(non_blocking=True)
+            valid_cats = [c for c in cats if isinstance(c, dict) and c.get("name") and c.get("id") is not None]
+            if valid_cats:
+                cat_names = [str(c["name"]) for c in valid_cats]
+                self._cats_map = {str(c["name"]): int(c["id"]) for c in valid_cats}
+            else:
+                cat_names = ["Default Work"]
+                self._cats_map = {"Default Work": None}
+
+            self._var_selected_cat = tk.StringVar(master=self.root, value=cat_names[0])
 
             combo_cat = ttk.Combobox(
                 btn_frame,
@@ -1211,14 +1581,14 @@ class VaaniDashboard:
                 btn_frame,
                 text="▶ Start Shift",
                 font=("Segoe UI", 9, "bold"),
-                bg=ACCENT,
+                bg=t["accent"],
                 fg="#FFFFFF",
-                activebackground=ACCENT_HOVER,
+                activebackground=t["accent_hover"],
                 activeforeground="#FFFFFF",
                 relief="flat",
                 bd=0,
                 padx=16,
-                pady=5,
+                pady=6,
                 cursor="hand2",
                 command=self._on_start_shift_click,
             )
@@ -1247,47 +1617,46 @@ class VaaniDashboard:
         Returns the validated note string, or None if the employee cancels.
         Never logs the note content.
         """
+        t = self.theme
         result: Dict[str, Optional[str]] = {"note": None}
 
         dlg = tk.Toplevel(self.root)
         dlg.title(f"Break Note Required — {break_name}")
         dlg.geometry("440x230")
         dlg.resizable(False, False)
-        dlg.configure(bg=BG_CARD)
+        dlg.configure(bg=t["bg_card"])
         dlg.transient(self.root)
         dlg.grab_set()
 
-        container = tk.Frame(dlg, bg=BG_CARD, padx=20, pady=16)
+        container = tk.Frame(dlg, bg=t["bg_card"], padx=20, pady=16)
         container.pack(fill="both", expand=True)
 
-        lbl_title = tk.Label(
+        tk.Label(
             container,
             text=f"Note Required for '{break_name}'",
             font=("Segoe UI", 11, "bold"),
-            fg=TEXT_MAIN,
-            bg=BG_CARD,
-        )
-        lbl_title.pack(anchor="w", pady=(0, 6))
+            fg=t["text_main"],
+            bg=t["bg_card"],
+        ).pack(anchor="w", pady=(0, 6))
 
-        lbl_hint = tk.Label(
+        tk.Label(
             container,
             text="Please enter a short note for this break reason (1–255 characters):",
             font=("Segoe UI", 9),
-            fg=TEXT_MUTED,
-            bg=BG_CARD,
-        )
-        lbl_hint.pack(anchor="w", pady=(0, 8))
+            fg=t["text_muted"],
+            bg=t["bg_card"],
+        ).pack(anchor="w", pady=(0, 8))
 
         note_var = tk.StringVar(master=dlg, value="")
         entry = tk.Entry(
             container,
             textvariable=note_var,
             font=("Segoe UI", 10),
-            bg=BG_DARK,
-            fg=TEXT_MAIN,
-            insertbackground=TEXT_MAIN,
+            bg=t["bg_input"],
+            fg=t["text_main"],
+            insertbackground=t["text_main"],
             relief="flat",
-            highlightbackground=BORDER_COLOR,
+            highlightbackground=t["border"],
             highlightthickness=1,
         )
         entry.pack(fill="x", ipady=5, pady=(0, 6))
@@ -1297,12 +1666,12 @@ class VaaniDashboard:
             container,
             text="",
             font=("Segoe UI", 8, "bold"),
-            fg=COLOR_DANGER,
-            bg=BG_CARD,
+            fg=t["danger"],
+            bg=t["bg_card"],
         )
         lbl_err.pack(anchor="w", pady=(0, 8))
 
-        btn_row = tk.Frame(container, bg=BG_CARD)
+        btn_row = tk.Frame(container, bg=t["bg_card"])
         btn_row.pack(fill="x", side="bottom")
 
         def _on_cancel(*_args):
@@ -1326,28 +1695,27 @@ class VaaniDashboard:
             except Exception:
                 pass
 
-        btn_cancel = tk.Button(
+        tk.Button(
             btn_row,
             text="Cancel",
             font=("Segoe UI", 9),
-            bg=BG_DARK,
-            fg=TEXT_MUTED,
+            bg=t["bg_pill"],
+            fg=t["text_muted"],
             relief="flat",
             bd=0,
             padx=14,
             pady=5,
             cursor="hand2",
             command=_on_cancel,
-        )
-        btn_cancel.pack(side="right", padx=(8, 0))
+        ).pack(side="right", padx=(8, 0))
 
-        btn_ok = tk.Button(
+        tk.Button(
             btn_row,
-            text="☕ Start Break",
+            text="Start Break",
             font=("Segoe UI", 9, "bold"),
-            bg="#6D28D9",
+            bg=t["purple"],
             fg="#FFFFFF",
-            activebackground="#7C3AED",
+            activebackground=t["purple_hover"],
             activeforeground="#FFFFFF",
             relief="flat",
             bd=0,
@@ -1355,8 +1723,7 @@ class VaaniDashboard:
             pady=5,
             cursor="hand2",
             command=_on_submit,
-        )
-        btn_ok.pack(side="right")
+        ).pack(side="right")
 
         dlg.protocol("WM_DELETE_WINDOW", _on_cancel)
         dlg.bind("<Return>", _on_submit)
@@ -1450,63 +1817,112 @@ class VaaniDashboard:
                     self._update_header_data()
                     self.show_view("overview")
                 else:
-                    messagebox.showerror("End Shift Failed", msg, parent=self.root)
+                    if "minimum" in msg.lower() or "remaining" in msg.lower() or "shortfall" in msg.lower():
+                        messagebox.showwarning("Shift Duration Requirement", msg, parent=self.root)
+                    else:
+                        messagebox.showerror("End Shift Failed", msg, parent=self.root)
             self.root.after(0, _ui_done)
 
         threading.Thread(target=_worker, daemon=True, name="ShiftEndWorker").start()
 
     # --------------------------------------------------------------------------
-    # VIEW: ACTIVITY TIMELINE
+    # VIEW: ACTIVITY (UNIFIED TIMELINE + APP USAGE)
     # --------------------------------------------------------------------------
-    def _render_timeline_view(self) -> None:
-        header = tk.Label(
-            self.content_container,
-            text="Activity Timeline",
-            font=("Segoe UI", 16, "bold"),
-            fg=TEXT_MAIN,
-            bg=BG_DARK,
-        )
-        header.pack(anchor="w", pady=(0, 4))
+    def _render_activity_view(self) -> None:
+        t = self.theme
 
-        sub = tk.Label(
-            self.content_container,
-            text="Chronological breakdown of 60-second activity buckets recorded during your shift.",
+        top_row = tk.Frame(self.content_container, bg=t["bg_app"])
+        top_row.pack(fill="x", pady=(0, 12))
+
+        title_block = tk.Frame(top_row, bg=t["bg_app"])
+        title_block.pack(side="left")
+
+        tk.Label(
+            title_block,
+            text="Activity & App Usage",
+            font=("Segoe UI", 15, "bold"),
+            fg=t["text_main"],
+            bg=t["bg_app"],
+        ).pack(anchor="w")
+
+        sub_text = (
+            "Chronological 60-second activity buckets recorded during today's shift."
+            if self._activity_subtab == "timeline"
+            else "Today's active time by executable name (.exe only — no URLs or titles)."
+        )
+        tk.Label(
+            title_block,
+            text=sub_text,
             font=("Segoe UI", 9),
-            fg=TEXT_MUTED,
-            bg=BG_DARK,
-        )
-        sub.pack(anchor="w", pady=(0, 12))
+            fg=t["text_muted"],
+            bg=t["bg_app"],
+        ).pack(anchor="w", pady=(2, 0))
 
-        # Table / Treeview Container
-        table_frame = tk.Frame(self.content_container, bg=BG_CARD)
+        # Segmented Pill Toggle (Timeline | App Usage)
+        seg = tk.Frame(top_row, bg=t["bg_card"], padx=3, pady=3, highlightbackground=t["border"], highlightthickness=1)
+        seg.pack(side="right", anchor="n")
+
+        def _switch_sub(sub: str):
+            self._activity_subtab = sub
+            self.show_view("activity")
+
+        for sub_key, sub_label in (("timeline", "Timeline"), ("apps", "App Usage")):
+            is_sel = self._activity_subtab == sub_key
+            tk.Button(
+                seg,
+                text=sub_label,
+                font=("Segoe UI", 8, "bold"),
+                bg=t["accent"] if is_sel else t["bg_card"],
+                fg="#FFFFFF" if is_sel else t["text_muted"],
+                activebackground=t["accent_hover"] if is_sel else t["bg_card_hover"],
+                activeforeground="#FFFFFF" if is_sel else t["text_main"],
+                relief="flat",
+                bd=0,
+                padx=14,
+                pady=5,
+                cursor="hand2",
+                command=lambda s=sub_key: _switch_sub(s),
+            ).pack(side="left")
+
+        if self._activity_subtab == "apps":
+            self._render_apps_body()
+        else:
+            self._render_timeline_body()
+
+    def _render_timeline_body(self) -> None:
+        t = self.theme
+        table_frame = tk.Frame(
+            self.content_container,
+            bg=t["bg_card"],
+            highlightbackground=t["border"],
+            highlightthickness=1,
+        )
         table_frame.pack(fill="both", expand=True)
 
         columns = ("time", "state", "active", "idle", "app", "sync")
         self.timeline_tree = ttk.Treeview(table_frame, columns=columns, show="headings", height=14)
 
-        self.timeline_tree.heading("time", text="Time Window")
-        self.timeline_tree.heading("state", text="State")
-        self.timeline_tree.heading("active", text="Active")
-        self.timeline_tree.heading("idle", text="Idle")
-        self.timeline_tree.heading("app", text="Primary Process")
-        self.timeline_tree.heading("sync", text="Sync Status")
+        self.timeline_tree.heading("time", text="TIME WINDOW")
+        self.timeline_tree.heading("state", text="STATE")
+        self.timeline_tree.heading("active", text="ACTIVE")
+        self.timeline_tree.heading("idle", text="IDLE")
+        self.timeline_tree.heading("app", text="PRIMARY APP")
+        self.timeline_tree.heading("sync", text="SYNC")
 
-        self.timeline_tree.column("time", width=140, anchor="w")
-        self.timeline_tree.column("state", width=90, anchor="center")
+        self.timeline_tree.column("time", width=150, anchor="w")
+        self.timeline_tree.column("state", width=95, anchor="center")
         self.timeline_tree.column("active", width=70, anchor="e")
         self.timeline_tree.column("idle", width=70, anchor="e")
         self.timeline_tree.column("app", width=180, anchor="w")
-        self.timeline_tree.column("sync", width=90, anchor="center")
+        self.timeline_tree.column("sync", width=95, anchor="center")
 
-        # Scrollbar
         scrollbar = ttk.Scrollbar(table_frame, orient="vertical", command=self.timeline_tree.yview)
         self.timeline_tree.configure(yscrollcommand=scrollbar.set)
 
         self.timeline_tree.pack(side="left", fill="both", expand=True)
         scrollbar.pack(side="right", fill="y")
 
-        # Populate rows
-        intervals = self.vm.get_timeline_intervals(limit=60)
+        intervals = self.vm.get_timeline_intervals(limit=80)
         for item in intervals:
             self.timeline_tree.insert("", "end", values=(
                 item["time_range"],
@@ -1517,477 +1933,399 @@ class VaaniDashboard:
                 item["sync_status"],
             ))
 
-    # --------------------------------------------------------------------------
-    # VIEW: APPLICATION USAGE
-    # --------------------------------------------------------------------------
-    def _render_apps_view(self) -> None:
-        header = tk.Label(
-            self.content_container,
-            text="Application Usage Breakdown",
-            font=("Segoe UI", 16, "bold"),
-            fg=TEXT_MAIN,
-            bg=BG_DARK,
-        )
-        header.pack(anchor="w", pady=(0, 4))
-
-        sub = tk.Label(
-            self.content_container,
-            text="Aggregated active time by process name for today's work shift.",
-            font=("Segoe UI", 9),
-            fg=TEXT_MUTED,
-            bg=BG_DARK,
-        )
-        sub.pack(anchor="w", pady=(0, 12))
-
-        # Privacy Pill Notice
-        notice_f = tk.Frame(self.content_container, bg=BG_CARD, padx=12, pady=8, highlightbackground=BORDER_COLOR, highlightthickness=1)
-        notice_f.pack(fill="x", pady=(0, 16))
-
-        lbl_notice = tk.Label(
-            notice_f,
-            text="💡 Transparency Notice: Only executable file names (.exe) are recorded. Window titles, browser URLs, files, and screen contents are NEVER captured.",
-            font=("Segoe UI", 8),
-            fg=ACCENT,
-            bg=BG_CARD,
-        )
-        lbl_notice.pack(anchor="w")
-
-        # Scrollable container for app progress rows
+    def _render_apps_body(self) -> None:
+        t = self.theme
         apps = self.vm.get_app_usage()
         if not apps:
-            lbl_empty = tk.Label(
+            empty_card = tk.Frame(
                 self.content_container,
+                bg=t["bg_card"],
+                padx=24,
+                pady=40,
+                highlightbackground=t["border"],
+                highlightthickness=1,
+            )
+            empty_card.pack(fill="both", expand=True)
+            tk.Label(
+                empty_card,
                 text="No application usage recorded for today yet.",
                 font=("Segoe UI", 10),
-                fg=TEXT_MUTED,
-                bg=BG_DARK,
-            )
-            lbl_empty.pack(pady=40)
+                fg=t["text_muted"],
+                bg=t["bg_card"],
+            ).pack()
             return
 
-        scroll_canvas = tk.Canvas(self.content_container, bg=BG_DARK, highlightthickness=0)
+        scroll_canvas = tk.Canvas(self.content_container, bg=t["bg_app"], highlightthickness=0)
         scroll_bar = ttk.Scrollbar(self.content_container, orient="vertical", command=scroll_canvas.yview)
-        scroll_content = tk.Frame(scroll_canvas, bg=BG_DARK)
+        scroll_content = tk.Frame(scroll_canvas, bg=t["bg_app"])
+
+        window_id = scroll_canvas.create_window((0, 0), window=scroll_content, anchor="nw")
+        scroll_canvas.configure(yscrollcommand=scroll_bar.set)
 
         scroll_content.bind(
             "<Configure>",
-            lambda e: scroll_canvas.configure(scrollregion=scroll_canvas.bbox("all"))
+            lambda _e: scroll_canvas.configure(scrollregion=scroll_canvas.bbox("all")),
         )
-        scroll_canvas.create_window((0, 0), window=scroll_content, anchor="nw", width=740)
-        scroll_canvas.configure(yscrollcommand=scroll_bar.set)
+        scroll_canvas.bind(
+            "<Configure>",
+            lambda e: scroll_canvas.itemconfigure(window_id, width=max(320, e.width)),
+        )
 
         scroll_canvas.pack(side="left", fill="both", expand=True)
         scroll_bar.pack(side="right", fill="y")
 
         for proc_name, dur_str, pct, _ in apps:
-            row = tk.Frame(scroll_content, bg=BG_CARD, padx=16, pady=10, highlightbackground=BORDER_COLOR, highlightthickness=1)
+            row = tk.Frame(scroll_content, bg=t["bg_card"], padx=16, pady=10, highlightbackground=t["border"], highlightthickness=1)
             row.pack(fill="x", pady=4)
 
-            top = tk.Frame(row, bg=BG_CARD)
+            top = tk.Frame(row, bg=t["bg_card"])
             top.pack(fill="x")
 
-            lbl_name = tk.Label(top, text=proc_name, font=("Segoe UI", 9, "bold"), fg=TEXT_MAIN, bg=BG_CARD)
-            lbl_name.pack(side="left")
+            tk.Label(top, text=proc_name, font=("Segoe UI", 9, "bold"), fg=t["text_main"], bg=t["bg_card"]).pack(side="left")
+            tk.Label(top, text=f"{dur_str}  ({pct}%)", font=("Segoe UI", 9, "bold"), fg=t["accent_text"], bg=t["bg_card"]).pack(side="right")
 
-            lbl_dur = tk.Label(top, text=f"{dur_str} ({pct}%)", font=("Segoe UI", 9), fg=ACCENT, bg=BG_CARD)
-            lbl_dur.pack(side="right")
+            # Responsive visual progress bar
+            pb_canvas = tk.Canvas(row, height=7, bg=t["progress_track"], highlightthickness=0)
+            pb_canvas.pack(fill="x", pady=(7, 0))
+            bar_id = pb_canvas.create_rectangle(0, 0, 2, 7, fill=t["accent"], outline="")
 
-            # Visual progress bar
-            pb_canvas = tk.Canvas(row, height=6, bg=BORDER_COLOR, highlightthickness=0)
-            pb_canvas.pack(fill="x", pady=(6, 0))
-            bar_width = max(2, int(700 * (pct / 100)))
-            pb_canvas.create_rectangle(0, 0, bar_width, 6, fill=ACCENT, outline="")
+            def _redraw_bar(event, c=pb_canvas, b=bar_id, p=pct):
+                w = max(2, int(event.width * (p / 100.0)))
+                c.coords(b, 0, 0, w, 7)
+
+            pb_canvas.bind("<Configure>", _redraw_bar)
 
     # --------------------------------------------------------------------------
-    # VIEW: DEVICE & ACCOUNT
+    # VIEW: ACCOUNT (DEVICE & EMPLOYEE)
     # --------------------------------------------------------------------------
     def _render_device_view(self) -> None:
-        header = tk.Label(
+        t = self.theme
+
+        tk.Label(
             self.content_container,
-            text="Device & Employee Account",
-            font=("Segoe UI", 16, "bold"),
-            fg=TEXT_MAIN,
-            bg=BG_DARK,
-        )
-        header.pack(anchor="w", pady=(0, 16))
+            text="Account & Workstation",
+            font=("Segoe UI", 15, "bold"),
+            fg=t["text_main"],
+            bg=t["bg_app"],
+        ).pack(anchor="w", pady=(0, 4))
+
+        tk.Label(
+            self.content_container,
+            text="Your bound Vaani CRM profile and paired workstation status.",
+            font=("Segoe UI", 9),
+            fg=t["text_muted"],
+            bg=t["bg_app"],
+        ).pack(anchor="w", pady=(0, 14))
 
         info = self.vm.get_device_account()
 
-        card = tk.Frame(self.content_container, bg=BG_CARD, padx=20, pady=16, highlightbackground=BORDER_COLOR, highlightthickness=1)
+        card = tk.Frame(self.content_container, bg=t["bg_card"], padx=20, pady=16, highlightbackground=t["border"], highlightthickness=1)
         card.pack(fill="x", pady=(0, 16))
 
         fields = [
-            ("Workstation Hostname", info["machine_name"]),
+            ("Employee", f"{info['employee_name']}  (#{info['employee_id']})"),
+            ("Email", info["employee_email"]),
+            ("Workstation", info["machine_name"]),
             ("Operating System", info["os_version"]),
-            ("Device UUID", info["device_uuid"]),
-            ("Client Version", f"v{info['client_version']}"),
-            ("Bound Employee Name", info["employee_name"]),
-            ("Bound Employee ID", f"#{info['employee_id']}"),
-            ("Bound Employee Email", info["employee_email"]),
-            ("Device Token (Masked)", info["auth_token_masked"]),
-            ("Target Backend URL", info["backend_url"]),
-            ("Local Database", info["db_path"]),
-            ("Log File", info["log_path"]),
+            ("Device ID", info["device_uuid"]),
+            ("Tracker Version", f"v{info['client_version']}"),
+            ("Pairing Status", "Paired & Verified" if info["is_authenticated"] else "Not Paired"),
         ]
 
         for idx, (label, val) in enumerate(fields):
-            row = tk.Frame(card, bg=BG_CARD)
-            row.pack(fill="x", pady=4)
+            if idx > 0:
+                tk.Frame(card, bg=t["border"], height=1).pack(fill="x", pady=4)
+            row = tk.Frame(card, bg=t["bg_card"])
+            row.pack(fill="x", pady=3)
 
-            lbl_k = tk.Label(row, text=label, font=("Segoe UI", 9), fg=TEXT_MUTED, bg=BG_CARD, width=22, anchor="w")
-            lbl_k.pack(side="left")
+            tk.Label(row, text=label, font=("Segoe UI", 9), fg=t["text_muted"], bg=t["bg_card"], width=18, anchor="w").pack(side="left")
 
-            lbl_v = tk.Label(row, text=str(val), font=("Segoe UI", 9, "bold"), fg=TEXT_MAIN, bg=BG_CARD, anchor="w")
-            lbl_v.pack(side="left", fill="x", expand=True)
+            val_color = t["success_fg"] if (label == "Pairing Status" and info["is_authenticated"]) else (
+                t["warning_fg"] if label == "Pairing Status" else t["text_main"]
+            )
+            tk.Label(row, text=str(val), font=("Segoe UI", 9, "bold"), fg=val_color, bg=t["bg_card"], anchor="w").pack(side="left", fill="x", expand=True)
 
-        # Action Buttons
-        btn_frame = tk.Frame(self.content_container, bg=BG_DARK)
-        btn_frame.pack(fill="x", pady=8)
+        # Shift-guarded Device Unpair (cannot unpair mid-shift to evade tracking)
+        shift_status = self.state_machine.shift_info.status if self.state_machine else ShiftStatus.NONE
+        shift_active_or_paused = shift_status in (ShiftStatus.ACTIVE, ShiftStatus.PAUSED)
 
-        btn_open_folder = tk.Button(
-            btn_frame,
-            text="📂 Open Data Folder",
-            font=("Segoe UI", 9),
-            bg=BG_CARD,
-            fg=TEXT_MAIN,
-            activebackground=BG_CARD_HOVER,
-            activeforeground=TEXT_MAIN,
-            relief="flat",
-            padx=14,
-            pady=8,
-            cursor="hand2",
-            command=self._on_open_data_folder,
-        )
-        btn_open_folder.pack(side="left", padx=(0, 10))
+        action_card = tk.Frame(self.content_container, bg=t["bg_card"], padx=20, pady=14, highlightbackground=t["border"], highlightthickness=1)
+        action_card.pack(fill="x")
 
-        btn_unpair = tk.Button(
-            btn_frame,
-            text="⚠️ Unpair / Re-register Device",
-            font=("Segoe UI", 9),
-            bg=BG_CARD,
-            fg=COLOR_DANGER,
-            activebackground=BG_CARD_HOVER,
-            activeforeground=COLOR_DANGER,
-            relief="flat",
-            padx=14,
-            pady=8,
-            cursor="hand2",
-            command=self._on_unpair_click,
-        )
-        btn_unpair.pack(side="left")
+        if shift_active_or_paused:
+            tk.Label(
+                action_card,
+                text="Workstation pairing is locked while a shift is active or paused. End your shift first if you need to unpair this PC.",
+                font=("Segoe UI", 9),
+                fg=t["text_muted"],
+                bg=t["bg_card"],
+                wraplength=640,
+                justify="left",
+            ).pack(anchor="w")
+        else:
+            row_unpair = tk.Frame(action_card, bg=t["bg_card"])
+            row_unpair.pack(fill="x")
 
-    def _on_open_data_folder(self) -> None:
-        """Opens %LOCALAPPDATA%\\VaaniTracker in Windows Explorer."""
-        data_dir = self.config.data_dir
-        if data_dir.exists():
-            if os.name == "nt":
-                os.startfile(str(data_dir))
-            else:
-                subprocess.Popen(["xdg-open", str(data_dir)])
+            tk.Label(
+                row_unpair,
+                text="Switching workstations? Unpair this PC when off shift.",
+                font=("Segoe UI", 9),
+                fg=t["text_muted"],
+                bg=t["bg_card"],
+            ).pack(side="left")
+
+            tk.Button(
+                row_unpair,
+                text="Unpair Device",
+                font=("Segoe UI", 9, "bold"),
+                bg=t["danger_bg"],
+                fg=t["danger_fg"],
+                activebackground=t["danger"],
+                activeforeground="#FFFFFF",
+                relief="flat",
+                padx=14,
+                pady=6,
+                cursor="hand2",
+                command=self._on_unpair_click,
+            ).pack(side="right")
 
     def _on_unpair_click(self) -> None:
-        """Prompts confirmation to revoke device credentials and unbind employee."""
+        """Revokes device token (best-effort) and unpairs workstation only when no shift is active."""
+        shift_status = self.state_machine.shift_info.status if self.state_machine else ShiftStatus.NONE
+        if shift_status in (ShiftStatus.ACTIVE, ShiftStatus.PAUSED):
+            messagebox.showwarning(
+                "Unpair Locked During Shift",
+                "This workstation cannot be unpaired while your shift is active or paused.\n"
+                "Please end your shift first, or ask an administrator to revoke the device.",
+                parent=self.root,
+            )
+            return
+
         confirm = messagebox.askyesno(
             "Confirm Device Unpair",
             "Are you sure you want to unpair this workstation?\n\n"
-            "This will clear local device credentials and halt activity tracking until re-registered.",
+            "This will clear local device credentials until you sign in again.",
             parent=self.root,
         )
-        if confirm:
-            self.auth_manager.clear_credentials()
-            messagebox.showinfo("Device Unpaired", "Device unpairing complete. Please re-register or pair device.", parent=self.root)
-            self._update_header_data()
-            self.show_view("device")
+        if not confirm:
+            return
+
+        # Best-effort server-side revocation before clearing local token
+        token = self.auth_manager.get_token() if self.auth_manager else None
+        device_uuid = self.config.device_uuid
+        if token and self.syncer and hasattr(self.syncer, "api_client") and hasattr(self.syncer.api_client, "revoke_device"):
+            try:
+                self.syncer.api_client.revoke_device(device_uuid, token)
+            except Exception as e:
+                logger.debug(f"Best-effort server revoke skipped: {e}")
+
+        # Halt tracking state cleanly BEFORE clearing credentials so aggregator never emits ORPHANED buckets
+        if self.state_machine:
+            self.state_machine.update_shift_status(ShiftInfo())
+            self.state_machine.set_connected(False)
+
+        self.auth_manager.clear_credentials()
+        messagebox.showinfo("Device Unpaired", "Device unpaired cleanly. Restart Vaani Tracker to pair again.", parent=self.root)
+        self._update_header_data()
+        self.show_view("account")
 
     # --------------------------------------------------------------------------
-    # VIEW: SETTINGS
+    # VIEW: SETTINGS (EMPLOYEE-ONLY PREFERENCES + LOCKED SERVER POLICY)
     # --------------------------------------------------------------------------
     def _render_settings_view(self) -> None:
-        header = tk.Label(
+        t = self.theme
+
+        tk.Label(
             self.content_container,
-            text="Tracker Settings",
-            font=("Segoe UI", 16, "bold"),
-            fg=TEXT_MAIN,
-            bg=BG_DARK,
-        )
-        header.pack(anchor="w", pady=(0, 16))
+            text="Settings",
+            font=("Segoe UI", 15, "bold"),
+            fg=t["text_main"],
+            bg=t["bg_app"],
+        ).pack(anchor="w", pady=(0, 4))
 
-        card = tk.Frame(self.content_container, bg=BG_CARD, padx=20, pady=16, highlightbackground=BORDER_COLOR, highlightthickness=1)
-        card.pack(fill="x", pady=(0, 16))
-
-        # Backend URL
-        lbl_url = tk.Label(card, text="Vaani CRM Backend URL", font=("Segoe UI", 9, "bold"), fg=TEXT_MAIN, bg=BG_CARD)
-        lbl_url.pack(anchor="w", pady=(0, 4))
-        self.entry_url = tk.Entry(card, font=("Segoe UI", 9), bg=BG_DARK, fg=TEXT_MAIN, insertbackground=TEXT_MAIN, relief="flat", bd=4)
-        self.entry_url.insert(0, self.config.backend_url)
-        self.entry_url.pack(fill="x", pady=(0, 12))
-
-        # Idle Timeout
-        lbl_idle = tk.Label(card, text="Idle Timeout Threshold (Seconds)", font=("Segoe UI", 9, "bold"), fg=TEXT_MAIN, bg=BG_CARD)
-        lbl_idle.pack(anchor="w", pady=(0, 4))
-        self.entry_idle = tk.Entry(card, font=("Segoe UI", 9), bg=BG_DARK, fg=TEXT_MAIN, insertbackground=TEXT_MAIN, relief="flat", bd=4)
-        self.entry_idle.insert(0, str(self.config.idle_threshold_seconds))
-        self.entry_idle.pack(fill="x", pady=(0, 12))
-
-        # Sync Interval
-        lbl_sync = tk.Label(card, text="Background Sync Interval (Seconds)", font=("Segoe UI", 9, "bold"), fg=TEXT_MAIN, bg=BG_CARD)
-        lbl_sync.pack(anchor="w", pady=(0, 4))
-        self.entry_sync = tk.Entry(card, font=("Segoe UI", 9), bg=BG_DARK, fg=TEXT_MAIN, insertbackground=TEXT_MAIN, relief="flat", bd=4)
-        self.entry_sync.insert(0, str(self.config.sync_interval_seconds))
-        self.entry_sync.pack(fill="x", pady=(0, 12))
-
-        # Track Apps Checkbox
-        self.var_track_apps = tk.BooleanVar(master=self.root, value=self.config.track_apps)
-        chk_apps = tk.Checkbutton(
-            card,
-            text="Enable foreground application name tracking (.exe name only)",
-            variable=self.var_track_apps,
+        tk.Label(
+            self.content_container,
+            text="Personalize display theme and startup preference. Tracking rules are managed by Vaani CRM.",
             font=("Segoe UI", 9),
-            fg=TEXT_MAIN,
-            bg=BG_CARD,
-            activebackground=BG_CARD,
-            activeforeground=TEXT_MAIN,
-            selectcolor=BG_DARK,
-        )
-        chk_apps.pack(anchor="w", pady=(0, 8))
+            fg=t["text_muted"],
+            bg=t["bg_app"],
+        ).pack(anchor="w", pady=(0, 14))
+
+        # Card 1: Employee Preferences (Appearance + Startup ONLY)
+        pref_card = tk.Frame(self.content_container, bg=t["bg_card"], padx=20, pady=16, highlightbackground=t["border"], highlightthickness=1)
+        pref_card.pack(fill="x", pady=(0, 14))
+
+        tk.Label(pref_card, text="Preferences", font=("Segoe UI", 10, "bold"), fg=t["text_main"], bg=t["bg_card"]).pack(anchor="w", pady=(0, 12))
+
+        # Appearance Theme Row
+        theme_row = tk.Frame(pref_card, bg=t["bg_card"])
+        theme_row.pack(fill="x", pady=(0, 12))
+
+        theme_lbl_box = tk.Frame(theme_row, bg=t["bg_card"])
+        theme_lbl_box.pack(side="left")
+        tk.Label(theme_lbl_box, text="Appearance Theme", font=("Segoe UI", 9, "bold"), fg=t["text_main"], bg=t["bg_card"]).pack(anchor="w")
+        tk.Label(theme_lbl_box, text="Switch between crisp Light mode and Dark mode.", font=("Segoe UI", 8), fg=t["text_subtle"], bg=t["bg_card"]).pack(anchor="w")
+
+        theme_seg = tk.Frame(theme_row, bg=t["bg_subtle"], padx=3, pady=3, highlightbackground=t["border"], highlightthickness=1)
+        theme_seg.pack(side="right")
+
+        for mode_key, mode_label in (("light", "☀ Light"), ("dark", "☾ Dark")):
+            is_sel = self._theme_name == mode_key
+            tk.Button(
+                theme_seg,
+                text=mode_label,
+                font=("Segoe UI", 8, "bold"),
+                bg=t["accent"] if is_sel else t["bg_subtle"],
+                fg="#FFFFFF" if is_sel else t["text_muted"],
+                activebackground=t["accent_hover"] if is_sel else t["bg_card_hover"],
+                activeforeground="#FFFFFF" if is_sel else t["text_main"],
+                relief="flat",
+                bd=0,
+                padx=14,
+                pady=5,
+                cursor="hand2",
+                command=lambda m=mode_key: self.set_theme(m),
+            ).pack(side="left")
+
+        tk.Frame(pref_card, bg=t["border"], height=1).pack(fill="x", pady=(0, 12))
 
         # Windows Startup Checkbox
         self.var_startup = tk.BooleanVar(master=self.root, value=is_run_on_startup_enabled())
-        chk_startup = tk.Checkbutton(
-            card,
+        startup_row = tk.Frame(pref_card, bg=t["bg_card"])
+        startup_row.pack(fill="x")
+
+        tk.Checkbutton(
+            startup_row,
             text="Launch Vaani Tracker automatically when Windows starts",
             variable=self.var_startup,
             font=("Segoe UI", 9),
-            fg=TEXT_MAIN,
-            bg=BG_CARD,
-            activebackground=BG_CARD,
-            activeforeground=TEXT_MAIN,
-            selectcolor=BG_DARK,
-        )
-        chk_startup.pack(anchor="w", pady=(0, 16))
-
-        # Save Button
-        btn_save = tk.Button(
-            card,
-            text="💾 Save Settings",
-            font=("Segoe UI", 9, "bold"),
-            bg=ACCENT,
-            fg="#000000",
-            activebackground=ACCENT_HOVER,
-            activeforeground="#000000",
-            relief="flat",
-            padx=16,
-            pady=8,
-            cursor="hand2",
+            fg=t["text_main"],
+            bg=t["bg_card"],
+            activebackground=t["bg_card"],
+            activeforeground=t["text_main"],
+            selectcolor=t["bg_input"],
             command=self._on_save_settings_click,
-        )
-        btn_save.pack(anchor="w")
+        ).pack(side="left")
 
-    def _on_save_settings_click(self) -> None:
-        """Validates and saves configuration changes to disk and runtime."""
-        url = self.entry_url.get().strip()
-        try:
-            idle_thresh = int(self.entry_idle.get().strip())
-            sync_int = int(self.entry_sync.get().strip())
-            if idle_thresh < 10 or sync_int < 5:
-                raise ValueError("Thresholds too small")
-        except ValueError:
-            messagebox.showerror("Invalid Input", "Idle threshold must be ≥10s and sync interval ≥5s.", parent=self.root)
-            return
+        # Card 2: Organization Tracking Policy (Read-Only / Anti-Tamper)
+        policy_card = tk.Frame(self.content_container, bg=t["bg_card"], padx=20, pady=16, highlightbackground=t["border"], highlightthickness=1)
+        policy_card.pack(fill="x", pady=(0, 14))
 
-        self.config.backend_url = url.rstrip("/")
-        self.config.idle_threshold_seconds = idle_thresh
-        self.config.sync_interval_seconds = sync_int
-        self.config.track_apps = self.var_track_apps.get()
-        self.config.save()
+        pol_hdr = tk.Frame(policy_card, bg=t["bg_card"])
+        pol_hdr.pack(fill="x", pady=(0, 10))
 
-        # Propagate settings dynamically to running in-memory components
-        if self.syncer and hasattr(self.syncer, "api_client") and self.syncer.api_client:
-            self.syncer.api_client.backend_url = self.config.backend_url
-        if self.state_machine:
-            self.state_machine.idle_threshold_seconds = idle_thresh
-        if hasattr(self, "aggregator") and self.aggregator:
-            self.aggregator.track_apps = self.config.track_apps
-        if self.syncer:
-            self.syncer.trigger_immediate_sync()
+        tk.Label(pol_hdr, text="Organization Tracking Policy", font=("Segoe UI", 10, "bold"), fg=t["text_main"], bg=t["bg_card"]).pack(side="left")
+        tk.Label(pol_hdr, text="MANAGED BY CRM", font=("Segoe UI", 7, "bold"), fg=t["accent_text"], bg=t["accent_soft"], padx=8, pady=2).pack(side="right")
 
-        # Update Windows startup registry
-        set_run_on_startup(self.var_startup.get())
-
-        messagebox.showinfo("Settings Saved", "Settings successfully updated and applied to active services.", parent=self.root)
-
-    # --------------------------------------------------------------------------
-    # VIEW: PRIVACY & RIGHTS
-    # --------------------------------------------------------------------------
-    def _render_privacy_view(self) -> None:
-        header = tk.Label(
-            self.content_container,
-            text="Employee Privacy & Transparency Matrix",
-            font=("Segoe UI", 16, "bold"),
-            fg=TEXT_MAIN,
-            bg=BG_DARK,
-        )
-        header.pack(anchor="w", pady=(0, 4))
-
-        sub = tk.Label(
-            self.content_container,
-            text="Vaani Desktop Tracker strictly adheres to workplace privacy principles. Review what is recorded vs. what is never collected.",
-            font=("Segoe UI", 9),
-            fg=TEXT_MUTED,
-            bg=BG_DARK,
-        )
-        sub.pack(anchor="w", pady=(0, 16))
-
-        cols_f = tk.Frame(self.content_container, bg=BG_DARK)
-        cols_f.pack(fill="x", pady=(0, 16))
-
-        # Left Column: What IS Recorded
-        col_yes = tk.Frame(cols_f, bg=BG_CARD, padx=16, pady=14, highlightbackground=BORDER_COLOR, highlightthickness=1)
-        col_yes.pack(side="left", fill="both", expand=True, padx=(0, 8))
-
-        lbl_yes_title = tk.Label(col_yes, text="✅ WHAT IS RECORDED", font=("Segoe UI", 10, "bold"), fg=COLOR_SUCCESS, bg=BG_CARD)
-        lbl_yes_title.pack(anchor="w", pady=(0, 8))
-
-        tracked_items = [
-            "Active keyboard / mouse presence seconds",
-            "Idle duration (absence of input for >60s)",
-            "Windows Workstation Lock & Unlock events",
-            "System Sleep, Suspend & Resume transitions",
-            "Foreground executable name (e.g. 'code.exe')",
-            "Authoritative shift start, break & end times",
+        policy_rows = [
+            ("CRM Workspace", self.config.backend_url),
+            ("Idle Detection Timeout", f"{self.config.idle_threshold_seconds} seconds (enforced)"),
+            ("Sync Interval", f"{self.config.sync_interval_seconds} seconds (enforced)"),
+            ("Foreground App Names", "Enabled · .exe only (enforced)" if self.config.track_apps else "Disabled by policy"),
         ]
-        for item in tracked_items:
-            row = tk.Label(col_yes, text=f"•  {item}", font=("Segoe UI", 9), fg=TEXT_MAIN, bg=BG_CARD, justify="left", wraplength=320)
-            row.pack(anchor="w", pady=3)
+        for idx, (label, val) in enumerate(policy_rows):
+            if idx > 0:
+                tk.Frame(policy_card, bg=t["border"], height=1).pack(fill="x", pady=4)
+            r = tk.Frame(policy_card, bg=t["bg_card"])
+            r.pack(fill="x", pady=2)
+            tk.Label(r, text=label, font=("Segoe UI", 9), fg=t["text_muted"], bg=t["bg_card"], width=22, anchor="w").pack(side="left")
+            tk.Label(r, text=val, font=("Segoe UI", 9, "bold"), fg=t["text_main"], bg=t["bg_card"], anchor="w").pack(side="left")
 
-        # Right Column: What is NEVER Recorded
-        col_no = tk.Frame(cols_f, bg=BG_CARD, padx=16, pady=14, highlightbackground=BORDER_COLOR, highlightthickness=1)
-        col_no.pack(side="right", fill="both", expand=True, padx=(8, 0))
-
-        lbl_no_title = tk.Label(col_no, text="🚫 WHAT IS NEVER RECORDED", font=("Segoe UI", 10, "bold"), fg=COLOR_DANGER, bg=BG_CARD)
-        lbl_no_title.pack(anchor="w", pady=(0, 8))
-
-        never_tracked_items = [
-            "NO keystrokes or typed text logging",
-            "NO screenshots or desktop captures",
-            "NO screen recording or video captures",
-            "NO clipboard inspection or copied text",
-            "NO web browser URLs or history tracking",
-            "NO document, file, or email content reading",
-            "NO webcam or microphone access",
-        ]
-        for item in never_tracked_items:
-            row = tk.Label(col_no, text=f"•  {item}", font=("Segoe UI", 9), fg=TEXT_MAIN, bg=BG_CARD, justify="left", wraplength=320)
-            row.pack(anchor="w", pady=3)
-
-        # Employee Rights Box
-        rights_box = tk.Frame(self.content_container, bg=BG_CARD, padx=16, pady=12, highlightbackground=BORDER_COLOR, highlightthickness=1)
-        rights_box.pack(fill="x", pady=8)
-
-        lbl_rights = tk.Label(
-            rights_box,
-            text="Employee Rights Guarantee: You can review your complete activity history at any time using the "
-                 "Activity Timeline and Summary tools. The tracking agent halts automatically outside scheduled work shifts.",
-            font=("Segoe UI", 9),
-            fg=TEXT_MUTED,
-            bg=BG_CARD,
-            wraplength=700,
-            justify="left",
-        )
-        lbl_rights.pack(anchor="w")
-
-    # --------------------------------------------------------------------------
-    # VIEW: DIAGNOSTICS & LOGS
-    # --------------------------------------------------------------------------
-    def _render_diagnostics_view(self) -> None:
-        header = tk.Label(
-            self.content_container,
-            text="Diagnostics & Runtime Logs",
-            font=("Segoe UI", 16, "bold"),
-            fg=TEXT_MAIN,
-            bg=BG_DARK,
-        )
-        header.pack(anchor="w", pady=(0, 12))
-
-        # Diagnostic Stats Bar
+        # Card 3: Sync & Support (Safe Read-Only Actions Only — No Data Folder Exposure)
         diag = self.vm.get_diagnostics()
-        stats_f = tk.Frame(self.content_container, bg=BG_CARD, padx=14, pady=10, highlightbackground=BORDER_COLOR, highlightthickness=1)
-        stats_f.pack(fill="x", pady=(0, 10))
+        maint_card = tk.Frame(self.content_container, bg=t["bg_card"], padx=20, pady=14, highlightbackground=t["border"], highlightthickness=1)
+        maint_card.pack(fill="x")
 
-        items = [
-            f"Database: {diag['database_size_kb']} KB",
-            f"Total Buckets: {diag['total_buckets']}",
-            f"Queued: {diag['pending_buckets']}",
-            f"Synced: {diag['synced_buckets']}",
-            f"Lock: {'Yes' if diag['is_locked'] else 'No'}",
-            f"Sleep: {'Yes' if diag['is_sleeping'] else 'No'}",
-        ]
-        for it in items:
-            lbl = tk.Label(stats_f, text=it, font=("Segoe UI", 8, "bold"), fg=TEXT_MAIN, bg=BG_CARD)
-            lbl.pack(side="left", padx=8)
+        tk.Label(
+            maint_card,
+            text="Sync & Support",
+            font=("Segoe UI", 10, "bold"),
+            fg=t["text_main"],
+            bg=t["bg_card"],
+        ).pack(anchor="w", pady=(0, 6))
 
-        # Scrolled Text for Logs
-        self.txt_logs = ScrolledText(
-            self.content_container,
-            height=13,
-            bg=BG_SIDEBAR,
-            fg=TEXT_MAIN,
-            insertbackground=TEXT_MAIN,
+        summary_line = f"Synced records: {diag['synced_buckets']}  ·  Pending sync: {diag['pending_buckets']}"
+        tk.Label(
+            maint_card,
+            text=summary_line,
+            font=("Segoe UI", 8),
+            fg=t["text_muted"],
+            bg=t["bg_card"],
+        ).pack(anchor="w", pady=(0, 10))
+
+        tools_bar = tk.Frame(maint_card, bg=t["bg_card"])
+        tools_bar.pack(fill="x")
+
+        tk.Button(
+            tools_bar,
+            text="Copy Support Info",
+            font=("Segoe UI", 8, "bold"),
+            bg=t["bg_pill"],
+            fg=t["accent_text"],
+            activebackground=t["bg_card_hover"],
+            activeforeground=t["text_main"],
             relief="flat",
-            bd=4,
-            font=("Consolas", 9),
-        )
-        self.txt_logs.pack(fill="both", expand=True, pady=(0, 10))
-
-        logs_content = self.vm.get_recent_logs()
-        self.txt_logs.insert("1.0", logs_content)
-        self.txt_logs.see("end")
-
-        # Action Buttons
-        btn_bar = tk.Frame(self.content_container, bg=BG_DARK)
-        btn_bar.pack(fill="x")
-
-        btn_refresh = tk.Button(
-            btn_bar,
-            text="🔄 Refresh Logs",
-            font=("Segoe UI", 9),
-            bg=BG_CARD,
-            fg=TEXT_MAIN,
-            relief="flat",
-            padx=12,
-            pady=6,
-            cursor="hand2",
-            command=self._on_refresh_logs,
-        )
-        btn_refresh.pack(side="left", padx=(0, 8))
-
-        btn_copy = tk.Button(
-            btn_bar,
-            text="📋 Copy Diagnostic Info",
-            font=("Segoe UI", 9),
-            bg=BG_CARD,
-            fg=ACCENT,
-            relief="flat",
+            highlightbackground=t["border"],
+            highlightthickness=1,
             padx=12,
             pady=6,
             cursor="hand2",
             command=self._on_copy_diagnostics,
-        )
-        btn_copy.pack(side="left")
+        ).pack(side="left", padx=(0, 8))
 
-    def _on_refresh_logs(self) -> None:
-        """Refreshes log text display."""
-        if hasattr(self, "txt_logs") and self.txt_logs.winfo_exists():
-            self.txt_logs.delete("1.0", "end")
-            self.txt_logs.insert("1.0", self.vm.get_recent_logs())
-            self.txt_logs.see("end")
+        if diag.get("dead_letter_buckets", 0) > 0:
+            tk.Button(
+                tools_bar,
+                text="↻ Retry Offline Sync",
+                font=("Segoe UI", 8, "bold"),
+                bg=t["warning_bg"],
+                fg=t["warning_fg"],
+                activebackground=t["warning"],
+                activeforeground="#FFFFFF",
+                relief="flat",
+                padx=12,
+                pady=6,
+                cursor="hand2",
+                command=self._on_retry_dead_letters_click,
+            ).pack(side="left")
+
+    def _on_retry_dead_letters_click(self) -> None:
+        """Requeues recent (<7 days) dead-letter buckets for current employee and triggers sync."""
+        emp_id = self.auth_manager.get_authenticated_employee_id() if self.auth_manager else None
+        count = self.queue.requeue_dead_letters(employee_id=emp_id)
+        if count > 0:
+            if self.syncer:
+                self.syncer.trigger_immediate_sync()
+            messagebox.showinfo(
+                "Queue Recovery Triggered",
+                f"Re-queued {count} recent offline record(s) for synchronization.",
+                parent=self.root,
+            )
+            self._update_header_data()
+            self.show_view("settings")
+        else:
+            messagebox.showinfo(
+                "Nothing to Retry",
+                "No recent offline records (within 7 days) were eligible for re-queuing.",
+                parent=self.root,
+            )
+
+    def _on_save_settings_click(self) -> None:
+        """Saves allowed employee preferences (startup toggle and theme) without permitting policy tampering."""
+        if hasattr(self, "var_startup") and self.var_startup is not None:
+            set_run_on_startup(bool(self.var_startup.get()))
+        self.config.theme = self._theme_name
+        try:
+            self.config.save()
+        except Exception as e:
+            logger.debug(f"Could not save preference: {e}")
 
     def _on_copy_diagnostics(self) -> None:
         """Copies masked diagnostic report to clipboard."""
         diag = self.vm.get_diagnostics()
         dev = self.vm.get_device_account()
         report = (
-            f"=== VAANI TRACKER DIAGNOSTIC REPORT ===\n"
+            f"=== VAANI TRACKER SUPPORT INFO ===\n"
             f"Timestamp: {datetime.now(timezone.utc).isoformat()}\n"
             f"Client Version: {dev['client_version']}\n"
             f"Machine: {dev['machine_name']}\n"
@@ -1995,69 +2333,12 @@ class VaaniDashboard:
             f"Device UUID: {dev['device_uuid']}\n"
             f"Employee: {dev['employee_name']} (#{dev['employee_id']})\n"
             f"Backend URL: {dev['backend_url']}\n"
-            f"Database Size: {diag['database_size_kb']} KB\n"
-            f"Total Buckets: {diag['total_buckets']}\n"
             f"Pending Sync: {diag['pending_buckets']}\n"
             f"State: {diag['current_state']}\n"
-            f"Locked: {diag['is_locked']}, Sleeping: {diag['is_sleeping']}\n"
         )
         self.root.clipboard_clear()
         self.root.clipboard_append(report)
-        messagebox.showinfo("Copied", "Diagnostic report copied to clipboard.", parent=self.root)
-
-    # --------------------------------------------------------------------------
-    # VIEW: ABOUT
-    # --------------------------------------------------------------------------
-    def _render_about_view(self) -> None:
-        about_card = tk.Frame(self.content_container, bg=BG_CARD, padx=24, pady=20, highlightbackground=BORDER_COLOR, highlightthickness=1)
-        about_card.pack(fill="both", expand=True)
-
-        # App Logo
-        icon_path = get_asset_path("vaani-logo.png")
-        if icon_path.exists():
-            try:
-                pil_logo = Image.open(icon_path).resize((180, 120), Image.Resampling.LANCZOS)
-                self._about_logo_img = ImageTk.PhotoImage(pil_logo, master=self.root)
-                lbl_logo = tk.Label(about_card, image=self._about_logo_img, bg=BG_CARD)
-                lbl_logo.pack(anchor="center", pady=(10, 16))
-            except Exception:
-                pass
-
-        lbl_app = tk.Label(about_card, text="Vaani Desktop Activity Tracker", font=("Segoe UI", 16, "bold"), fg=TEXT_MAIN, bg=BG_CARD)
-        lbl_app.pack(anchor="center")
-
-        lbl_v = tk.Label(about_card, text=f"Version {APP_VERSION} (Production Release)", font=("Segoe UI", 10), fg=ACCENT, bg=BG_CARD)
-        lbl_v.pack(anchor="center", pady=(2, 12))
-
-        lbl_desc = tk.Label(
-            about_card,
-            text="High-reliability Windows desktop activity tracker designed for enterprise telecalling teams and remote video editors.\n"
-                 "Engineered with transparent work duration auditing, offline SQLite WAL queuing, and native Win32 hardware event monitoring.",
-            font=("Segoe UI", 9),
-            fg=TEXT_MUTED,
-            bg=BG_CARD,
-            justify="center",
-            wraplength=600,
-        )
-        lbl_desc.pack(anchor="center", pady=(0, 16))
-
-        lbl_copy = tk.Label(about_card, text="© 2026 Vaani Telecalling CRM · All Rights Reserved", font=("Segoe UI", 8), fg=TEXT_DARK, bg=BG_CARD)
-        lbl_copy.pack(anchor="center", pady=(0, 12))
-
-        btn_site = tk.Button(
-            about_card,
-            text="🌐 Visit Vaani Website",
-            font=("Segoe UI", 9, "bold"),
-            bg=ACCENT,
-            fg="#000000",
-            activebackground=ACCENT_HOVER,
-            relief="flat",
-            padx=14,
-            pady=6,
-            cursor="hand2",
-            command=self._on_visit_website,
-        )
-        btn_site.pack(anchor="center")
+        messagebox.showinfo("Copied", "Support info copied to clipboard.", parent=self.root)
 
     def _on_visit_website(self) -> None:
         import webbrowser
@@ -2068,7 +2349,7 @@ class VaaniDashboard:
     # --------------------------------------------------------------------------
     def _on_sync_now_click(self) -> None:
         """Triggers manual background sync and refreshes status badge."""
-        self.btn_sync_now.configure(text="⏳ Syncing...", state="disabled")
+        self.btn_sync_now.configure(text="Syncing...", state="disabled")
 
         def _worker():
             try:
@@ -2081,27 +2362,60 @@ class VaaniDashboard:
 
     def _on_sync_finished(self) -> None:
         """Called when manual sync completes."""
-        self.btn_sync_now.configure(text="🔄 Sync Now", state="normal")
+        self.btn_sync_now.configure(text="↻ Sync", state="normal")
         self._update_header_data()
-        if self._current_tab in ("overview", "timeline", "diagnostics"):
+        if self._current_tab in ("overview", "activity", "settings"):
             self.show_view(self._current_tab)
 
     def _update_header_data(self) -> None:
         """Updates header badge indicators."""
+        t = self.theme
         header = self.vm.get_header_data()
 
         # Update sync badge
         if header["is_synced"]:
-            self.lbl_sync_badge.configure(text="☁ All synced", fg=COLOR_SUCCESS)
+            self.lbl_sync_badge.configure(text="● Synced", fg=t["success_fg"], bg=t["success_bg"])
         else:
-            self.lbl_sync_badge.configure(text=f"☁ {header['pending_count']} pending", fg=COLOR_WARNING)
+            self.lbl_sync_badge.configure(text=f"● {header['pending_count']} pending", fg=t["warning_fg"], bg=t["warning_bg"])
 
         # Update state pill
         self.lbl_state_text.configure(text=header["state_label"])
         self.state_canvas.itemconfig(self.state_dot, fill=header["state_color"])
 
         # Update employee pill
-        self.lbl_emp_pill.configure(text=f"👤 {header['employee_name']} (#{header['employee_id']})")
+        self.lbl_emp_pill.configure(text=f"{header['employee_name']} (#{header['employee_id']})")
+
+    def _refresh_overview_live_metrics(self) -> None:
+        """Updates Overview KPI values and shift summary smoothly in-place without rebuilding widgets."""
+        if self._current_tab != "overview":
+            return
+
+        current_shift_status = self.state_machine.shift_info.status
+        if self._last_rendered_shift_status is not None and current_shift_status != self._last_rendered_shift_status:
+            # Shift status changed externally (e.g. from CRM web/mobile); rebuild shift controls cleanly
+            self.show_view("overview")
+            return
+
+        if self._overview_kpi_labels:
+            cards_by_title = {c["title"]: c for c in self.vm.get_kpi_cards()}
+            for title, (lbl_val, lbl_sub) in self._overview_kpi_labels.items():
+                card = cards_by_title.get(title)
+                if card and lbl_val.winfo_exists():
+                    lbl_val.configure(text=card["value"])
+                    lbl_sub.configure(text=card["subtext"])
+
+        if self._overview_shift_desc_lbl and self._overview_shift_desc_lbl.winfo_exists():
+            shift = self.state_machine.shift_info
+            if shift.status == ShiftStatus.ACTIVE:
+                cat_display = shift.current_category_name or "General Work"
+                self._overview_shift_desc_lbl.configure(
+                    text=f"Category: {cat_display}  ·  Net Work: {format_duration(shift.net_seconds)}"
+                )
+            elif shift.status == ShiftStatus.PAUSED:
+                brk_display = shift.current_break_name or "Break"
+                self._overview_shift_desc_lbl.configure(
+                    text=f"Paused on {brk_display}  ·  Break Time: {format_duration(shift.break_seconds)}"
+                )
 
     def _tick_ui(self) -> None:
         """Periodic UI update every 2 seconds."""
@@ -2110,6 +2424,7 @@ class VaaniDashboard:
 
         try:
             self._update_header_data()
+            self._refresh_overview_live_metrics()
         except Exception:
             pass
 
