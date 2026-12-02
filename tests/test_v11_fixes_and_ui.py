@@ -393,8 +393,8 @@ class TestV11ReliabilityAndSecurity(unittest.TestCase):
             self.assertEqual(dash._theme_name, "light")
             self.assertEqual(self.config.theme, "light")
 
-            # Exactly 4 focused navigation tabs (no Privacy/Diagnostics/About clutter)
-            self.assertEqual(list(dash.nav_buttons.keys()), ["overview", "activity", "account", "settings"])
+            # Focused navigation tabs (Overview, Work Report, Activity, Account, Settings — no Privacy/Diagnostics/About clutter)
+            self.assertEqual(list(dash.nav_buttons.keys()), ["overview", "work_report", "activity", "account", "settings"])
 
             # Settings UI must NOT expose tamperable server URL / idle timeout / sync / track_apps controls
             dash.show_view("settings")

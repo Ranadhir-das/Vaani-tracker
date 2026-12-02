@@ -384,6 +384,7 @@ class VaaniTrackerApp:
             queue=self.queue,
             on_exit=self._on_tray_exit,
             on_open_dashboard=self.show_dashboard,
+            on_open_work_report=self.show_work_report,
             auth_manager=self.auth_manager,
         )
 
@@ -559,6 +560,26 @@ class VaaniTrackerApp:
                     self.dashboard.show()
                 except Exception as e:
                     logger.error(f"Error showing dashboard on main thread: {e}")
+        else:
+            self._handle_external_activation()
+
+    def show_work_report(self) -> None:
+        """Restores the dashboard and switches directly to the Work Report tab."""
+        def _open_tab():
+            if self.dashboard and hasattr(self.dashboard, "show"):
+                try:
+                    self.dashboard.show()
+                    self.dashboard.show_view("work_report")
+                except Exception as e:
+                    logger.error(f"Error opening Work Report tab: {e}")
+
+        if threading.current_thread() is threading.main_thread():
+            _open_tab()
+        elif self.dashboard and getattr(self.dashboard, "root", None):
+            try:
+                self.dashboard.root.after(0, _open_tab)
+            except Exception:
+                self._handle_external_activation()
         else:
             self._handle_external_activation()
 

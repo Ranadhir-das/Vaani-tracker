@@ -43,6 +43,11 @@ class ShiftInfo:
     current_category_name: Optional[str] = None
     server_time: Optional[str] = None
     last_checked_at: str = field(default_factory=current_utc_iso)
+    employee_role: Optional[str] = None
+    employee_role_label: Optional[str] = None
+    is_project_worker: bool = False
+    today_work_report_submitted: bool = False
+    today_work_report_id: Optional[int] = None
 
     @property
     def is_active(self) -> bool:

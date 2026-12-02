@@ -22,6 +22,8 @@ from ..models import ShiftInfo
 from ..storage.queue import ActivityQueue
 from ..client.auth import DeviceAuthManager
 from .icons import get_asset_path, STATE_COLORS
+from .work_report_panel import WorkReportPanel, open_early_end_request_dialog
+from ..core.work_report import extract_api_error_message
 from ..windows.win32 import (
     MSIX_STARTUP_TASK_ID,
     get_msix_package_family_name,
@@ -630,6 +632,7 @@ class DashboardViewModel:
         return False, extra.get("message") or extra.get("error") or "Failed to resume shift."
 
     def end_shift(self, note: str = "", force_early: bool = False) -> Tuple[bool, str]:
+        self._last_end_shift_extra: Dict[str, Any] = {}
         token = self.auth_manager.get_token()
         if not token:
             return False, "Device is not authenticated."
@@ -641,6 +644,7 @@ class DashboardViewModel:
             note=note,
             force_early=force_early,
         )
+        self._last_end_shift_extra = dict(extra or {})
         if ok:
             self.state_machine.update_shift_status(shift)
             if hasattr(self.syncer, "trigger_immediate_sync"):
@@ -650,6 +654,95 @@ class DashboardViewModel:
                     pass
             return True, "Shift ended successfully."
         return False, extra.get("message") or extra.get("error") or "Failed to end shift."
+
+    def get_last_end_shift_extra(self) -> Dict[str, Any]:
+        return dict(getattr(self, "_last_end_shift_extra", {}) or {})
+
+    # ------------------------------------------------------------------
+    # Work Report, Projects & Early Shift End ViewModel Methods
+    # ------------------------------------------------------------------
+
+    def fetch_work_reports_workspace(self) -> Tuple[bool, Any]:
+        token = self.auth_manager.get_token() if self.auth_manager else None
+        if not token:
+            return False, "Device is not authenticated."
+        if not self.syncer or not hasattr(self.syncer, "api_client"):
+            return False, "API client is not available."
+        ok, data = self.syncer.api_client.fetch_work_reports(self.config.device_uuid, token)
+        if ok:
+            return True, data
+        return False, extract_api_error_message(data, "Could not load work reports.")
+
+    def submit_work_report(self, payload: Dict[str, Any]) -> Tuple[bool, str, Dict[str, Any]]:
+        token = self.auth_manager.get_token() if self.auth_manager else None
+        if not token:
+            return False, "Device is not authenticated.", {}
+        if not self.syncer or not hasattr(self.syncer, "api_client"):
+            return False, "API client is not available.", {}
+        ok, data = self.syncer.api_client.submit_work_report(self.config.device_uuid, token, payload)
+        if ok:
+            shift = getattr(self.state_machine, "shift_info", None)
+            if shift is not None:
+                shift.today_work_report_submitted = True
+                if data.get("id") is not None:
+                    shift.today_work_report_id = data.get("id")
+            return True, str(data.get("message") or "Work report saved successfully."), data
+        return False, extract_api_error_message(data, "Failed to submit work report."), data
+
+    def create_project(self, payload: Dict[str, Any]) -> Tuple[bool, str, Dict[str, Any]]:
+        token = self.auth_manager.get_token() if self.auth_manager else None
+        if not token:
+            return False, "Device is not authenticated.", {}
+        if not self.syncer or not hasattr(self.syncer, "api_client"):
+            return False, "API client is not available.", {}
+        ok, data = self.syncer.api_client.create_project(self.config.device_uuid, token, payload)
+        if ok:
+            return True, f"Project '{data.get('title', '')}' created successfully.", data
+        return False, extract_api_error_message(data, "Failed to create project."), data
+
+    def request_project_completion(self, project_id: int) -> Tuple[bool, str]:
+        token = self.auth_manager.get_token() if self.auth_manager else None
+        if not token:
+            return False, "Device is not authenticated."
+        if not self.syncer or not hasattr(self.syncer, "api_client"):
+            return False, "API client is not available."
+        ok, data = self.syncer.api_client.request_project_completion(self.config.device_uuid, token, project_id)
+        if ok:
+            return True, str(data.get("detail") or "Completion review requested.")
+        return False, extract_api_error_message(data, "Could not request completion.")
+
+    def request_project_due_date_extension(self, project_id: int, requested_due_date: str, reason: str) -> Tuple[bool, str]:
+        token = self.auth_manager.get_token() if self.auth_manager else None
+        if not token:
+            return False, "Device is not authenticated."
+        if not self.syncer or not hasattr(self.syncer, "api_client"):
+            return False, "API client is not available."
+        ok, data = self.syncer.api_client.request_project_due_date_extension(
+            self.config.device_uuid,
+            token,
+            project_id,
+            requested_due_date,
+            reason,
+        )
+        if ok:
+            return True, str(data.get("detail") or "Due-date extension request submitted.")
+        return False, extract_api_error_message(data, "Could not request due-date extension.")
+
+    def submit_early_end_request(self, reason: str, session_id: Optional[int] = None) -> Tuple[bool, str]:
+        token = self.auth_manager.get_token() if self.auth_manager else None
+        if not token:
+            return False, "Device is not authenticated."
+        if not self.syncer or not hasattr(self.syncer, "api_client"):
+            return False, "API client is not available."
+        ok, data = self.syncer.api_client.submit_early_end_request(
+            device_uuid=self.config.device_uuid,
+            token=token,
+            reason=reason,
+            session_id=session_id,
+        )
+        if ok:
+            return True, str(data.get("detail") or "Early shift end request submitted for admin approval.")
+        return False, extract_api_error_message(data, "Could not submit early shift end request.")
 
 
 class VaaniDashboard:
@@ -691,6 +784,7 @@ class VaaniDashboard:
         self._overview_shift_desc_lbl: Optional[tk.Label] = None
         self._last_rendered_shift_status: Optional[ShiftStatus] = None
         self._meta_prefetch_in_flight = False
+        self.work_report_panel = WorkReportPanel(self)
 
         raw_theme = str(getattr(config, "theme", "light") or "light").strip().lower()
         self._theme_name = raw_theme if raw_theme in THEMES else "light"
@@ -740,6 +834,8 @@ class VaaniDashboard:
     def _rebuild_ui_for_theme(self) -> None:
         """Re-applies styles and rebuilds window chrome cleanly for the active theme."""
         active_tab = self._current_tab
+        if active_tab == "work_report" and hasattr(self, "work_report_panel"):
+            self.work_report_panel.snapshot_form_drafts()
         self.root.configure(bg=self.theme["bg_app"])
         self._setup_styles()
         for child in self.root.winfo_children():
@@ -1017,6 +1113,7 @@ class VaaniDashboard:
 
         nav_items = [
             ("overview", "Overview"),
+            ("work_report", "Work Report"),
             ("activity", "Activity"),
             ("account", "Account"),
             ("settings", "Settings"),
@@ -1094,10 +1191,16 @@ class VaaniDashboard:
         t = self.theme
 
         # Map legacy tab names cleanly for backwards compatibility
+        if self._current_tab == "work_report" and tab_id != "work_report" and hasattr(self, "work_report_panel"):
+            self.work_report_panel.snapshot_form_drafts()
+
         alias_map = {
             "timeline": ("activity", "timeline"),
             "apps": ("activity", "apps"),
             "device": ("account", None),
+            "report": ("work_report", None),
+            "reports": ("work_report", None),
+            "projects": ("work_report", "projects"),
             "privacy": ("overview", None),
             "about": ("overview", None),
             "diagnostics": ("settings", None),
@@ -1105,7 +1208,9 @@ class VaaniDashboard:
         if tab_id in alias_map:
             canonical, sub = alias_map[tab_id]
             tab_id = canonical
-            if sub:
+            if sub == "projects":
+                self.work_report_panel.subtab = "projects"
+            elif sub:
                 self._activity_subtab = sub
 
         if tab_id not in self.nav_buttons:
@@ -1134,6 +1239,8 @@ class VaaniDashboard:
         # Render selected view
         if tab_id == "overview":
             self._render_overview_view()
+        elif tab_id == "work_report":
+            self.work_report_panel.render(self.content_container)
         elif tab_id == "activity":
             self._render_activity_view()
         elif tab_id == "account":
@@ -1169,6 +1276,9 @@ class VaaniDashboard:
 
         # Shift & Attendance Controls Card
         self._render_shift_controls_card()
+
+        # Compact Daily Work Report Status Strip (phone-free daily workflow)
+        self._render_work_report_overview_strip()
 
         # 4 Essential Metric Cards (Active, Idle, Break, Sync Queue)
         cards_grid = tk.Frame(self.content_container, bg=t["bg_app"])
@@ -1840,19 +1950,97 @@ class VaaniDashboard:
 
         threading.Thread(target=_worker, daemon=True, name="ShiftResumeWorker").start()
 
+    def _render_work_report_overview_strip(self) -> None:
+        """Compact Work Report status banner on Overview with 1-click navigation."""
+        t = self.theme
+        shift = self.state_machine.shift_info
+        submitted = bool(getattr(shift, "today_work_report_submitted", False))
+
+        bg = t["success_bg"] if submitted else t["bg_card"]
+        border = t["success"] if submitted else t["border"]
+        fg = t["success_fg"] if submitted else t["text_main"]
+
+        strip = tk.Frame(
+            self.content_container,
+            bg=bg,
+            padx=14,
+            pady=10,
+            highlightbackground=border,
+            highlightthickness=1,
+        )
+        strip.pack(fill="x", pady=(0, 14))
+
+        if submitted:
+            msg = "✓ Today's Work Report has been submitted to Vaani CRM."
+            btn_text = "View / Update Report →"
+            btn_bg, btn_fg = t["bg_card"], t["success_fg"]
+        else:
+            msg = "Daily Work Report: Not submitted yet for today — submit directly from desktop before ending shift."
+            btn_text = "Submit Work Report →"
+            btn_bg, btn_fg = t["accent"], "#FFFFFF"
+
+        tk.Label(
+            strip,
+            text=msg,
+            font=("Segoe UI", 9, "bold" if submitted else "normal"),
+            fg=fg,
+            bg=bg,
+            anchor="w",
+        ).pack(side="left", fill="x", expand=True)
+
+        tk.Button(
+            strip,
+            text=btn_text,
+            font=("Segoe UI", 8, "bold"),
+            bg=btn_bg,
+            fg=btn_fg,
+            activebackground=t["accent_hover"] if not submitted else t["bg_card_hover"],
+            activeforeground=btn_fg,
+            relief="flat",
+            padx=12,
+            pady=5,
+            cursor="hand2",
+            command=lambda: self.show_view("work_report"),
+        ).pack(side="right", padx=(10, 0))
+
     def _on_end_shift_click(self) -> None:
-        if not messagebox.askyesno("Confirm End Shift", "Are you sure you want to clock out and end your shift for today?", parent=self.root):
-            return
+        shift = self.state_machine.shift_info
+        if not bool(getattr(shift, "today_work_report_submitted", False)):
+            choice = messagebox.askyesnocancel(
+                "Submit Work Report First?",
+                "You haven't submitted today's Work Report yet.\n\n"
+                "• Click YES to submit your Work Report before ending shift.\n"
+                "• Click NO to end shift now without submitting.\n"
+                "• Click Cancel to stay clocked in.",
+                parent=self.root,
+            )
+            if choice is True:
+                self.show_view("work_report")
+                return
+            if choice is None:
+                return
+        else:
+            if not messagebox.askyesno(
+                "Confirm End Shift",
+                "Are you sure you want to clock out and end your shift for today?",
+                parent=self.root,
+            ):
+                return
+
+        current_session_id = shift.session_id
 
         def _worker():
             ok, msg = self.vm.end_shift()
+            extra = self.vm.get_last_end_shift_extra() if hasattr(self.vm, "get_last_end_shift_extra") else {}
             def _ui_done():
                 if ok:
                     self._update_header_data()
                     self.show_view("overview")
                 else:
-                    if "minimum" in msg.lower() or "remaining" in msg.lower() or "shortfall" in msg.lower():
-                        messagebox.showwarning("Shift Duration Requirement", msg, parent=self.root)
+                    if extra.get("can_request_early_end"):
+                        open_early_end_request_dialog(self, msg, session_id=current_session_id)
+                    elif "minimum" in msg.lower() or "remaining" in msg.lower() or "shortfall" in msg.lower():
+                        open_early_end_request_dialog(self, msg, session_id=current_session_id)
                     else:
                         messagebox.showerror("End Shift Failed", msg, parent=self.root)
             self.root.after(0, _ui_done)

@@ -35,6 +35,7 @@ class VaaniTrayApp:
         queue: ActivityQueue,
         on_exit: Optional[Callable[[], None]] = None,
         on_open_dashboard: Optional[Callable[[], None]] = None,
+        on_open_work_report: Optional[Callable[[], None]] = None,
         auth_manager: Optional[Any] = None,
     ):
         self.config = config
@@ -43,6 +44,7 @@ class VaaniTrayApp:
         self.queue = queue
         self.on_exit = on_exit
         self.on_open_dashboard = on_open_dashboard
+        self.on_open_work_report = on_open_work_report
         self.auth_manager = auth_manager
 
         self._icon: Optional["pystray.Icon"] = None
@@ -198,6 +200,8 @@ class VaaniTrayApp:
 
         if self.on_open_dashboard:
             menu_items.append(item("📊 Open Dashboard", self._on_open_dashboard_click, default=True))
+        if self.on_open_work_report or self.on_open_dashboard:
+            menu_items.append(item("📝 Submit Work Report", self._on_open_work_report_click))
 
         menu_items.extend([
             item("🔄 Sync Now", self._on_sync_now),
@@ -216,6 +220,17 @@ class VaaniTrayApp:
                 self.on_open_dashboard()
             except Exception as e:
                 logger.error(f"Error opening dashboard from tray: {e}", exc_info=True)
+
+    def _on_open_work_report_click(self) -> None:
+        """Opens the dashboard directly on the Work Report tab."""
+        if self._exit_requested.is_set() or self._stopped.is_set():
+            return
+        cb = self.on_open_work_report or self.on_open_dashboard
+        if cb:
+            try:
+                cb()
+            except Exception as e:
+                logger.error(f"Error opening work report from tray: {e}", exc_info=True)
 
     def _on_state_changed(self, old_state: TrackerState, new_state: TrackerState) -> None:
         """Updates the tray icon image and tooltip on state transition."""

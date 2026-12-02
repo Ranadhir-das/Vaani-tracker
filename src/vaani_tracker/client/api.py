@@ -152,6 +152,8 @@ class VaaniApiClient:
         method: str = "GET",
         data: Optional[Dict[str, Any]] = None,
         headers: Optional[Dict[str, str]] = None,
+        audit_telemetry: bool = True,
+        timeout: Optional[float] = None,
     ) -> Tuple[int, Dict[str, Any]]:
         """Makes an HTTP/HTTPS request using standard urllib.
 
@@ -173,10 +175,10 @@ class VaaniApiClient:
 
         body_bytes = None
         if data is not None:
-            # Audit outgoing payload against strict privacy rules before serializing
-            # Telemetry payloads must never contain passwords, keystrokes, URLs, etc.
-            # Registration payload may contain user-entered login credentials.
-            if endpoint != "/api/v1/desktop-tracker/register/":
+            # Audit outgoing telemetry payloads against strict privacy rules before serializing.
+            # Telemetry payloads must never contain passwords, keystrokes, URLs, titles, or images.
+            # Registration and explicit employee-authored Work Report/Project forms opt out via audit_telemetry=False.
+            if audit_telemetry and endpoint != "/api/v1/desktop-tracker/register/":
                 PrivacyGuard.audit_payload(data)
             body_bytes = json.dumps(data).encode("utf-8")
             req_headers["Content-Type"] = "application/json"
@@ -191,7 +193,8 @@ class VaaniApiClient:
             else:
                 open_fn = getattr(self, "_opener", urllib.request).open
 
-            with open_fn(req, timeout=self.timeout) as response:
+            effective_timeout = self.timeout if timeout is None else timeout
+            with open_fn(req, timeout=effective_timeout) as response:
                 status_code = response.getcode()
                 raw_content = response.read().decode("utf-8")
                 try:
@@ -543,6 +546,24 @@ class VaaniApiClient:
     @classmethod
     def _parse_shift_payload(cls, data: Dict[str, Any]) -> ShiftInfo:
         """Parses authoritative CRM shift serialization into ShiftInfo."""
+        emp_role = data.get("employee_role")
+        emp_role_label = data.get("employee_role_label")
+        is_project_worker = bool(
+            data.get("is_project_worker")
+            or (str(emp_role or "").upper() in ("IT", "VIDEO_EDITOR"))
+        )
+        raw_report = data.get("today_work_report") or {}
+        report_submitted = bool(raw_report.get("submitted", False))
+        report_id = raw_report.get("id")
+
+        common_extra = {
+            "employee_role": emp_role,
+            "employee_role_label": emp_role_label,
+            "is_project_worker": is_project_worker,
+            "today_work_report_submitted": report_submitted,
+            "today_work_report_id": report_id,
+        }
+
         raw_session = data.get("session") or {}
         # If active session is null but last_completed_session exists, reflect COMPLETED shift status
         if not raw_session and (data.get("has_completed_today") or data.get("last_completed_session")):
@@ -558,6 +579,7 @@ class VaaniApiClient:
                 current_break_name=None,
                 current_category_name=None,
                 server_time=data.get("server_time"),
+                **common_extra,
             )
         elif not raw_session and not data.get("has_active_session"):
             return ShiftInfo(
@@ -569,6 +591,7 @@ class VaaniApiClient:
                 current_break_name=None,
                 current_category_name=None,
                 server_time=data.get("server_time"),
+                **common_extra,
             )
         else:
             raw_status = str(raw_session.get("status", "NONE")).upper()
@@ -594,6 +617,7 @@ class VaaniApiClient:
                 current_break_name=brk_name,
                 current_category_name=cat_name,
                 server_time=data.get("server_time"),
+                **common_extra,
             )
 
     def fetch_shift_meta(
@@ -798,4 +822,158 @@ class VaaniApiClient:
             return True, status, f"Server reachable (HTTP {status})."
         err_msg = data.get("message") or data.get("error") or "Server unreachable."
         return False, 0, str(err_msg)
+
+    # ------------------------------------------------------------------
+    # Phone-Free Desktop Work Reports, Projects & Early Shift End APIs
+    # ------------------------------------------------------------------
+
+    def _device_headers(self, device_uuid: str, token: str) -> Dict[str, str]:
+        return {
+            "Authorization": f"Bearer {token}",
+            "X-Device-Token": token,
+            "X-Device-UUID": device_uuid,
+        }
+
+    def fetch_work_reports(
+        self,
+        device_uuid: str,
+        token: str,
+    ) -> Tuple[bool, Dict[str, Any]]:
+        """Fetches today's work report status, recent reports, projects, and attendance requests.
+
+        Endpoint: GET /api/v1/desktop-tracker/work-reports/
+        """
+        status, data = self._make_request(
+            "/api/v1/desktop-tracker/work-reports/",
+            method="GET",
+            headers=self._device_headers(device_uuid, token),
+        )
+        if status == 200:
+            return True, data
+        return False, {**data, "http_status": status}
+
+    def submit_work_report(
+        self,
+        device_uuid: str,
+        token: str,
+        payload: Dict[str, Any],
+    ) -> Tuple[bool, Dict[str, Any]]:
+        """Submits an employee-authored daily or project-wise work report.
+
+        Endpoint: POST /api/v1/desktop-tracker/work-reports/
+        Note: audit_telemetry=False is scoped strictly to user-submitted work report forms
+        (which intentionally allow work_links, reference_link, and optional proof photo).
+        """
+        status, data = self._make_request(
+            "/api/v1/desktop-tracker/work-reports/",
+            method="POST",
+            data=payload,
+            headers=self._device_headers(device_uuid, token),
+            audit_telemetry=False,
+            timeout=30.0,
+        )
+        if status in (200, 201):
+            return True, data
+        return False, {**data, "http_status": status}
+
+    def create_project(
+        self,
+        device_uuid: str,
+        token: str,
+        payload: Dict[str, Any],
+    ) -> Tuple[bool, Dict[str, Any]]:
+        """Creates a self-created project from Desktop Tracker (IT / Video Editor).
+
+        Endpoint: POST /api/v1/desktop-tracker/projects/
+        """
+        status, data = self._make_request(
+            "/api/v1/desktop-tracker/projects/",
+            method="POST",
+            data=payload,
+            headers=self._device_headers(device_uuid, token),
+            audit_telemetry=False,
+        )
+        if status in (200, 201):
+            return True, data
+        return False, {**data, "http_status": status}
+
+    def request_project_completion(
+        self,
+        device_uuid: str,
+        token: str,
+        project_id: int,
+    ) -> Tuple[bool, Dict[str, Any]]:
+        """Requests completion review on an active project.
+
+        Endpoint: POST /api/v1/desktop-tracker/projects/<id>/request-completion/
+        """
+        status, data = self._make_request(
+            f"/api/v1/desktop-tracker/projects/{int(project_id)}/request-completion/",
+            method="POST",
+            data={},
+            headers=self._device_headers(device_uuid, token),
+            audit_telemetry=False,
+        )
+        if status in (200, 201):
+            return True, data
+        return False, {**data, "http_status": status}
+
+    def request_project_due_date_extension(
+        self,
+        device_uuid: str,
+        token: str,
+        project_id: int,
+        requested_due_date: str,
+        reason: str,
+    ) -> Tuple[bool, Dict[str, Any]]:
+        """Submits a due-date extension request for an active project.
+
+        Endpoint: POST /api/v1/desktop-tracker/projects/<id>/due-date-requests/
+        """
+        status, data = self._make_request(
+            f"/api/v1/desktop-tracker/projects/{int(project_id)}/due-date-requests/",
+            method="POST",
+            data={
+                "requested_due_date": requested_due_date.strip(),
+                "reason": reason.strip(),
+            },
+            headers=self._device_headers(device_uuid, token),
+            audit_telemetry=False,
+        )
+        if status in (200, 201):
+            return True, data
+        return False, {**data, "http_status": status}
+
+    def submit_early_end_request(
+        self,
+        device_uuid: str,
+        token: str,
+        reason: str,
+        date_str: Optional[str] = None,
+        request_type: str = "EARLY_SHIFT_END",
+        session_id: Optional[int] = None,
+    ) -> Tuple[bool, Dict[str, Any]]:
+        """Submits an Early Shift End (or Late Arrival) request from Desktop Tracker.
+
+        Endpoint: POST /api/v1/desktop-tracker/shift/early-end-request/
+        """
+        payload: Dict[str, Any] = {
+            "request_type": request_type,
+            "reason": reason.strip(),
+        }
+        if date_str:
+            payload["date"] = date_str
+        if session_id is not None:
+            payload["session_id"] = int(session_id)
+
+        status, data = self._make_request(
+            "/api/v1/desktop-tracker/shift/early-end-request/",
+            method="POST",
+            data=payload,
+            headers=self._device_headers(device_uuid, token),
+            audit_telemetry=False,
+        )
+        if status in (200, 201):
+            return True, data
+        return False, {**data, "http_status": status}
 
