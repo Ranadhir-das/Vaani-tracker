@@ -22,6 +22,11 @@ from ..models import ShiftInfo
 from ..storage.queue import ActivityQueue
 from ..client.auth import DeviceAuthManager
 from .icons import get_asset_path, STATE_COLORS
+from ..windows.win32 import (
+    MSIX_STARTUP_TASK_ID,
+    get_msix_package_family_name,
+    is_running_as_msix,
+)
 from .summary import format_duration
 
 logger = logging.getLogger(__name__)
@@ -126,11 +131,32 @@ THEMES: Dict[str, Dict[str, str]] = {
 
 
 def is_run_on_startup_enabled() -> bool:
-    """Checks if VaaniTracker is configured in Windows user startup registry."""
+    """Checks if VaaniTracker is configured to launch at Windows sign-in.
+
+    When running as an MSIX / Microsoft Store package, inspects the native
+    windows.startupTask state rather than HKCU\\...\\Run.
+    """
     if os.name != "nt":
         return False
     try:
         import winreg
+        if is_running_as_msix():
+            pfn = get_msix_package_family_name()
+            if not pfn:
+                return True
+            task_key = (
+                rf"Software\Classes\Local Settings\Software\Microsoft\Windows"
+                rf"\CurrentVersion\AppModel\SystemAppData\{pfn}\{MSIX_STARTUP_TASK_ID}"
+            )
+            try:
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, task_key, 0, winreg.KEY_READ) as key:
+                    state, _ = winreg.QueryValueEx(key, "State")
+                    # StartupTaskState: 0=Disabled, 1=DisabledByUser, 2=Enabled, 3=DisabledByPolicy, 4=EnabledByPolicy
+                    return int(state) in (2, 4)
+            except FileNotFoundError:
+                # Manifest declares Enabled="true"; key is only created after Windows records state
+                return True
+
         key_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_READ) as key:
             winreg.QueryValueEx(key, "VaaniTracker")
@@ -140,8 +166,16 @@ def is_run_on_startup_enabled() -> bool:
 
 
 def set_run_on_startup(enabled: bool) -> bool:
-    """Enables or disables automatic startup in Windows user registry."""
+    """Enables or disables automatic startup in Windows user registry.
+
+    When running as an MSIX package, Windows manages startup natively via the
+    declared windows.startupTask extension (Settings -> Apps -> Startup), so
+    we intentionally avoid writing virtualized HKCU\\...\\Run keys.
+    """
     if os.name != "nt":
+        return False
+    if is_running_as_msix():
+        logger.debug("Running inside MSIX package; Windows Startup Apps manages startupTask natively.")
         return False
     try:
         import winreg
@@ -2189,23 +2223,49 @@ class VaaniDashboard:
 
         tk.Frame(pref_card, bg=t["border"], height=1).pack(fill="x", pady=(0, 12))
 
-        # Windows Startup Checkbox
+        # Windows Startup Preference (MSIX uses native Windows Startup Apps; standalone uses HKCU Run)
         self.var_startup = tk.BooleanVar(master=self.root, value=is_run_on_startup_enabled())
         startup_row = tk.Frame(pref_card, bg=t["bg_card"])
         startup_row.pack(fill="x")
 
-        tk.Checkbutton(
-            startup_row,
-            text="Launch Vaani Tracker automatically when Windows starts",
-            variable=self.var_startup,
-            font=("Segoe UI", 9),
-            fg=t["text_main"],
-            bg=t["bg_card"],
-            activebackground=t["bg_card"],
-            activeforeground=t["text_main"],
-            selectcolor=t["bg_input"],
-            command=self._on_save_settings_click,
-        ).pack(side="left")
+        if is_running_as_msix():
+            status_txt = "Enabled" if self.var_startup.get() else "Disabled"
+            tk.Label(
+                startup_row,
+                text=f"Windows Startup: {status_txt} (managed by Windows Startup Apps)",
+                font=("Segoe UI", 9),
+                fg=t["text_main"],
+                bg=t["bg_card"],
+            ).pack(side="left")
+            tk.Button(
+                startup_row,
+                text="Open Startup Settings ↗",
+                font=("Segoe UI", 8, "bold"),
+                bg=t["bg_pill"],
+                fg=t["accent_text"],
+                activebackground=t["bg_card_hover"],
+                activeforeground=t["text_main"],
+                relief="flat",
+                highlightbackground=t["border"],
+                highlightthickness=1,
+                padx=10,
+                pady=4,
+                cursor="hand2",
+                command=self._on_open_windows_startup_settings,
+            ).pack(side="right")
+        else:
+            tk.Checkbutton(
+                startup_row,
+                text="Launch Vaani Tracker automatically when Windows starts",
+                variable=self.var_startup,
+                font=("Segoe UI", 9),
+                fg=t["text_main"],
+                bg=t["bg_card"],
+                activebackground=t["bg_card"],
+                activeforeground=t["text_main"],
+                selectcolor=t["bg_input"],
+                command=self._on_save_settings_click,
+            ).pack(side="left")
 
         # Card 2: Organization Tracking Policy (Read-Only / Anti-Tamper)
         policy_card = tk.Frame(self.content_container, bg=t["bg_card"], padx=20, pady=16, highlightbackground=t["border"], highlightthickness=1)
@@ -2310,9 +2370,17 @@ class VaaniDashboard:
                 parent=self.root,
             )
 
+    def _on_open_windows_startup_settings(self) -> None:
+        """Opens Windows Settings -> Apps -> Startup for MSIX-managed startupTask."""
+        try:
+            if hasattr(os, "startfile"):
+                os.startfile("ms-settings:startupapps")
+        except Exception as e:
+            logger.debug(f"Could not open Windows Startup Settings: {e}")
+
     def _on_save_settings_click(self) -> None:
         """Saves allowed employee preferences (startup toggle and theme) without permitting policy tampering."""
-        if hasattr(self, "var_startup") and self.var_startup is not None:
+        if not is_running_as_msix() and hasattr(self, "var_startup") and self.var_startup is not None:
             set_run_on_startup(bool(self.var_startup.get()))
         self.config.theme = self._theme_name
         try:
@@ -2324,10 +2392,12 @@ class VaaniDashboard:
         """Copies masked diagnostic report to clipboard."""
         diag = self.vm.get_diagnostics()
         dev = self.vm.get_device_account()
+        pkg_mode = "Microsoft Store (MSIX)" if is_running_as_msix() else "Windows Standalone (.exe)"
         report = (
             f"=== VAANI TRACKER SUPPORT INFO ===\n"
             f"Timestamp: {datetime.now(timezone.utc).isoformat()}\n"
             f"Client Version: {dev['client_version']}\n"
+            f"Packaging: {pkg_mode}\n"
             f"Machine: {dev['machine_name']}\n"
             f"OS: {dev['os_version']}\n"
             f"Device UUID: {dev['device_uuid']}\n"

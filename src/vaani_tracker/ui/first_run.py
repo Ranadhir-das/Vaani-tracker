@@ -744,18 +744,28 @@ class FirstRunWizard:
 
         # Optional auto-start preference on completion
         self._var_wizard_startup = tk.BooleanVar(master=self.root, value=True)
+        from ..windows.win32 import is_running_as_msix
         if getattr(sys, "frozen", False):
-            tk.Checkbutton(
-                self.step_container,
-                text="Launch Vaani Tracker automatically when Windows starts (Recommended)",
-                variable=self._var_wizard_startup,
-                font=("Segoe UI", 9),
-                fg=TEXT_MAIN,
-                bg=BG_DARK,
-                activebackground=BG_DARK,
-                activeforeground=TEXT_MAIN,
-                selectcolor=BG_CARD,
-            ).pack(anchor="w", pady=(0, 8))
+            if is_running_as_msix():
+                tk.Label(
+                    self.step_container,
+                    text="✓ Windows auto-start is pre-configured via Windows Startup Apps.",
+                    font=("Segoe UI", 9),
+                    fg=TEXT_MUTED,
+                    bg=BG_DARK,
+                ).pack(anchor="w", pady=(0, 8))
+            else:
+                tk.Checkbutton(
+                    self.step_container,
+                    text="Launch Vaani Tracker automatically when Windows starts (Recommended)",
+                    variable=self._var_wizard_startup,
+                    font=("Segoe UI", 9),
+                    fg=TEXT_MAIN,
+                    bg=BG_DARK,
+                    activebackground=BG_DARK,
+                    activeforeground=TEXT_MAIN,
+                    selectcolor=BG_CARD,
+                ).pack(anchor="w", pady=(0, 8))
 
         # Bottom Button Bar
         btn_bar = tk.Frame(self.step_container, bg=BG_DARK)
@@ -782,8 +792,10 @@ class FirstRunWizard:
         logger.info("First-run setup wizard finished.")
         if getattr(sys, "frozen", False) and hasattr(self, "_var_wizard_startup") and self._var_wizard_startup.get():
             try:
-                from .dashboard import set_run_on_startup
-                set_run_on_startup(True)
+                from ..windows.win32 import is_running_as_msix
+                if not is_running_as_msix():
+                    from .dashboard import set_run_on_startup
+                    set_run_on_startup(True)
             except Exception as e:
                 logger.debug(f"Could not configure Windows startup on wizard finish: {e}")
         self.completed = True

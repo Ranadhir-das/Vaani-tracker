@@ -35,6 +35,9 @@ WM_QUIT = 0x0012
 PM_NOREMOVE = 0x0000
 ERROR_ALREADY_EXISTS = 183
 ERROR_CLASS_ALREADY_EXISTS = 1410
+ERROR_INSUFFICIENT_BUFFER = 122
+APPMODEL_ERROR_NO_PACKAGE = 15700
+MSIX_STARTUP_TASK_ID = "VaaniTrackerStartup"
 
 # Standard Win32 Window Procedure callback signature
 # LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam);
@@ -275,3 +278,60 @@ def enable_high_dpi_awareness() -> bool:
 
     _DPI_INITIALIZED = True
     return False
+
+
+def get_msix_package_full_name() -> str | None:
+    """Returns the MSIX Package Full Name if running with package identity, else None."""
+    if platform.system() != "Windows":
+        return None
+    try:
+        kernel32 = ctypes.windll.kernel32
+        fn = getattr(kernel32, "GetCurrentPackageFullName", None)
+        if fn is None:
+            return None
+        fn.argtypes = [ctypes.POINTER(ctypes.c_uint32), ctypes.c_wchar_p]
+        fn.restype = LONG
+
+        length = ctypes.c_uint32(0)
+        rc = fn(ctypes.byref(length), None)
+        if rc == APPMODEL_ERROR_NO_PACKAGE or length.value == 0:
+            return None
+        if rc == ERROR_INSUFFICIENT_BUFFER:
+            buf = ctypes.create_unicode_buffer(length.value)
+            rc = fn(ctypes.byref(length), buf)
+            if rc == 0 and buf.value:
+                return buf.value
+    except Exception as e:
+        logger.debug("GetCurrentPackageFullName check failed: %s", e)
+    return None
+
+
+def get_msix_package_family_name() -> str | None:
+    """Returns the MSIX Package Family Name (PFN) if packaged, else None."""
+    if platform.system() != "Windows":
+        return None
+    try:
+        kernel32 = ctypes.windll.kernel32
+        fn = getattr(kernel32, "GetCurrentPackageFamilyName", None)
+        if fn is None:
+            return None
+        fn.argtypes = [ctypes.POINTER(ctypes.c_uint32), ctypes.c_wchar_p]
+        fn.restype = LONG
+
+        length = ctypes.c_uint32(0)
+        rc = fn(ctypes.byref(length), None)
+        if rc == APPMODEL_ERROR_NO_PACKAGE or length.value == 0:
+            return None
+        if rc == ERROR_INSUFFICIENT_BUFFER:
+            buf = ctypes.create_unicode_buffer(length.value)
+            rc = fn(ctypes.byref(length), buf)
+            if rc == 0 and buf.value:
+                return buf.value
+    except Exception as e:
+        logger.debug("GetCurrentPackageFamilyName check failed: %s", e)
+    return None
+
+
+def is_running_as_msix() -> bool:
+    """True when executing inside an MSIX / Microsoft Store package container."""
+    return get_msix_package_full_name() is not None

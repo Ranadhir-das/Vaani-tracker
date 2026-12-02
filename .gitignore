@@ -40,6 +40,15 @@ summary.html
 # Inno Setup
 Output/
 
+# MSIX local SDK tools, staging, and packages/certificates
+.tools/
+msix/staging/
+*.msix
+*.msixbundle
+*.msixupload
+*.cer
+*.pfx
+
 
 # Virtual environments
 .venv/
