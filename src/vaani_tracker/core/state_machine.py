@@ -133,8 +133,18 @@ class TrackingStateMachine:
         if not self._shift_info.session_id:
             return TrackerState.STOPPED
 
-        # Rule 2: End Shift stops the tracking session
-        if self._shift_info.status in (ShiftStatus.COMPLETED, ShiftStatus.NONE, ShiftStatus.NOT_STARTED):
+        # Rule 2: End Shift or 12:00 AM Midnight Auto-Close stops the tracking session
+        if self._shift_info.status in (
+            ShiftStatus.COMPLETED,
+            ShiftStatus.AUTO_CLOSED,
+            ShiftStatus.NONE,
+            ShiftStatus.NOT_STARTED,
+        ):
+            return TrackerState.STOPPED
+
+        # Rule 2b: Automatic 12:00 AM IST Midnight Cutoff enforcement
+        # Never track work activity past midnight on a forgotten shift (counted as Missing Checkout).
+        if self._shift_info.is_past_midnight_cutoff():
             return TrackerState.STOPPED
 
         # Rule 3: Start Break pauses work tracking

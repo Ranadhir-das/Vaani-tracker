@@ -36,6 +36,7 @@ class VaaniTrayApp:
         on_exit: Optional[Callable[[], None]] = None,
         on_open_dashboard: Optional[Callable[[], None]] = None,
         on_open_work_report: Optional[Callable[[], None]] = None,
+        on_logout: Optional[Callable[[], None]] = None,
         auth_manager: Optional[Any] = None,
     ):
         self.config = config
@@ -45,6 +46,7 @@ class VaaniTrayApp:
         self.on_exit = on_exit
         self.on_open_dashboard = on_open_dashboard
         self.on_open_work_report = on_open_work_report
+        self.on_logout = on_logout
         self.auth_manager = auth_manager
 
         self._icon: Optional["pystray.Icon"] = None
@@ -132,6 +134,8 @@ class VaaniTrayApp:
         shift = self.state_machine.shift_info
 
         if state == TrackerState.STOPPED:
+            if shift.status == ShiftStatus.AUTO_CLOSED:
+                return "Vaani: Shift Auto-Ended (12:00 AM)"
             return "Vaani: Shift Not Started"
         elif state == TrackerState.PAUSED:
             reason = f" ({shift.current_break_name})" if shift.current_break_name else ""
@@ -194,7 +198,7 @@ class VaaniTrayApp:
             menu_items.append(item("▶ Resume Shift", self._on_tray_resume_shift))
             menu_items.append(item("⏹ End Shift...", self._on_open_dashboard_click))
             menu_items.append(pystray.Menu.SEPARATOR)
-        elif shift.status in (ShiftStatus.NOT_STARTED, ShiftStatus.NONE):
+        elif shift.status in (ShiftStatus.NOT_STARTED, ShiftStatus.NONE, ShiftStatus.AUTO_CLOSED):
             menu_items.append(item("▶ Start Shift...", self._on_open_dashboard_click))
             menu_items.append(pystray.Menu.SEPARATOR)
 
@@ -203,11 +207,11 @@ class VaaniTrayApp:
         if self.on_open_work_report or self.on_open_dashboard:
             menu_items.append(item("📝 Submit Work Report", self._on_open_work_report_click))
 
-        menu_items.extend([
-            item("🔄 Sync Now", self._on_sync_now),
-            pystray.Menu.SEPARATOR,
-            item("❌ Exit Tracker", self._on_quit),
-        ])
+        menu_items.append(item("🔄 Sync Now", self._on_sync_now))
+        menu_items.append(pystray.Menu.SEPARATOR)
+        if self.on_logout:
+            menu_items.append(item("🚪 Logout", self._on_logout_click))
+        menu_items.append(item("❌ Exit Tracker", self._on_quit))
 
         return pystray.Menu(*menu_items)
 
@@ -359,6 +363,17 @@ class VaaniTrayApp:
         except Exception as e:
             logger.error(f"Failed to display activity summary: {e}", exc_info=True)
 
+    def _on_logout_click(self) -> None:
+        """Handles user clicking 'Logout' from system tray."""
+        if self._exit_requested.is_set() or self._stopped.is_set():
+            return
+        logger.info("Logout requested from system tray.")
+        if self.on_logout:
+            try:
+                self.on_logout()
+            except Exception as e:
+                logger.error(f"Error during on_logout callback: {e}", exc_info=True)
+
     def _on_quit(self) -> None:
         """Handles user clicking 'Exit Tracker'."""
         if self._exit_requested.is_set():
@@ -399,8 +414,16 @@ class VaaniTrayApp:
         finally:
             self._stopped.set()
 
+    def reset_for_restart(self) -> None:
+        """Clears stopped/exit flags so tray icon can be restarted after an in-app re-login."""
+        self._exit_requested.clear()
+        self._stopped.clear()
+        with self._meta_lock:
+            self._cached_break_reasons = None
+
     def run_detached(self) -> None:
         """Runs the tray icon inside a background thread."""
+        self.reset_for_restart()
         self._thread = threading.Thread(target=self.run, daemon=True, name="VaaniTrayThread")
         self._thread.start()
 

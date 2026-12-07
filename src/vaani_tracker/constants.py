@@ -28,6 +28,7 @@ class ShiftStatus(str, Enum):
     ACTIVE = "ACTIVE"
     PAUSED = "PAUSED"
     COMPLETED = "COMPLETED"
+    AUTO_CLOSED = "AUTO_CLOSED"
     NOT_STARTED = "NOT_STARTED"
     NONE = "NONE"
 
@@ -43,7 +44,7 @@ class SyncStatus(str, Enum):
 
 
 # Application release metadata
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 
 # Operational defaults
 DEFAULT_IDLE_THRESHOLD_SECONDS = 60

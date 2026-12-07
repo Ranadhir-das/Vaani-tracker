@@ -658,6 +658,51 @@ class DashboardViewModel:
     def get_last_end_shift_extra(self) -> Dict[str, Any]:
         return dict(getattr(self, "_last_end_shift_extra", {}) or {})
 
+    def logout(
+        self,
+        aggregator: Optional[Any] = None,
+        reason: str = "Employee logged out from desktop tracker",
+    ) -> Tuple[bool, str]:
+        """Logs out cleanly matching Vaani mobile APK semantics.
+
+        - Flushes any in-progress activity bucket and attempts a bounded sync before revoking token.
+        - Calls backend /logout/ (falling back to /device/revoke/) so server revokes token & logs AuditEvent.
+        - Does NOT silently close an active WorkSession (shift start/end are explicit; forgotten shifts auto-end at 12:00 AM).
+        - Halts local tracking state and clears DPAPI credentials.
+        """
+        if aggregator is not None and hasattr(aggregator, "close_current_bucket"):
+            try:
+                aggregator.close_current_bucket()
+            except Exception as e:
+                logger.debug(f"Best-effort bucket flush before logout skipped: {e}")
+
+        if self.syncer is not None and hasattr(self.syncer, "sync_pending_now"):
+            try:
+                self.syncer.sync_pending_now()
+            except Exception as e:
+                logger.debug(f"Best-effort sync before logout skipped: {e}")
+
+        token = self.auth_manager.get_token() if self.auth_manager else None
+        device_uuid = self.config.device_uuid
+        if token and self.syncer and hasattr(self.syncer, "api_client"):
+            api = self.syncer.api_client
+            try:
+                if hasattr(api, "logout_device"):
+                    api.logout_device(device_uuid, token, reason=reason)
+                elif hasattr(api, "revoke_device"):
+                    api.revoke_device(device_uuid, token, reason=reason)
+            except Exception as e:
+                logger.debug(f"Best-effort server logout skipped: {e}")
+
+        if self.state_machine:
+            self.state_machine.update_shift_status(ShiftInfo())
+            self.state_machine.set_connected(False)
+
+        if self.auth_manager:
+            self.auth_manager.clear_credentials()
+
+        return True, "Logged out successfully."
+
     # ------------------------------------------------------------------
     # Work Report, Projects & Early Shift End ViewModel Methods
     # ------------------------------------------------------------------
@@ -756,6 +801,7 @@ class VaaniDashboard:
         queue: ActivityQueue,
         auth_manager: DeviceAuthManager,
         on_exit: Optional[Callable[[], None]] = None,
+        on_logout: Optional[Callable[[], None]] = None,
         root: Optional[tk.Tk] = None,
         aggregator: Optional[Any] = None,
     ):
@@ -765,6 +811,7 @@ class VaaniDashboard:
         self.queue = queue
         self.auth_manager = auth_manager
         self.on_exit = on_exit
+        self.on_logout = on_logout
         self.aggregator = aggregator
 
         self.vm = DashboardViewModel(
@@ -783,6 +830,9 @@ class VaaniDashboard:
         self._overview_kpi_labels: Dict[str, Tuple[tk.Label, tk.Label]] = {}
         self._overview_shift_desc_lbl: Optional[tk.Label] = None
         self._last_rendered_shift_status: Optional[ShiftStatus] = None
+        self._last_rendered_auto_closed_id: Optional[int] = None
+        self._dismissed_auto_closed_id: Optional[int] = None
+        self._notified_auto_closed_id: Optional[int] = None
         self._meta_prefetch_in_flight = False
         self.work_report_panel = WorkReportPanel(self)
 
@@ -1095,7 +1145,25 @@ class VaaniDashboard:
             cursor="hand2",
             command=self.toggle_theme,
         )
-        self.btn_theme_toggle.pack(side="left")
+        self.btn_theme_toggle.pack(side="left", padx=(0, 6))
+
+        # Logout Button (matching Vaani Mobile APK 1-click sign out)
+        self.btn_header_logout = tk.Button(
+            actions_frame,
+            text="Logout",
+            font=("Segoe UI", 8, "bold"),
+            bg=t["danger_bg"],
+            fg=t["danger_fg"],
+            activebackground=t["danger"],
+            activeforeground="#FFFFFF",
+            relief="flat",
+            bd=0,
+            padx=10,
+            pady=4,
+            cursor="hand2",
+            command=self._on_logout_click,
+        )
+        self.btn_header_logout.pack(side="left")
 
     def _build_sidebar(self) -> None:
         """Constructs sleek left navigation bar with only the 4 essential views."""
@@ -1273,6 +1341,9 @@ class VaaniDashboard:
             fg=t["text_muted"],
             bg=t["bg_app"],
         ).pack(side="right", pady=(4, 0))
+
+        # Missing Checkout Alert Banner (when a previous shift auto-ended at 12:00 AM)
+        self._render_midnight_missing_checkout_banner()
 
         # Shift & Attendance Controls Card
         self._render_shift_controls_card()
@@ -1466,6 +1537,73 @@ class VaaniDashboard:
             pass
         return [], []
 
+    def _render_midnight_missing_checkout_banner(self) -> None:
+        """Displays a prominent alert when a recent shift was auto-ended at 12:00 AM (Missing Checkout)."""
+        t = self.theme
+        shift = self.state_machine.shift_info
+        auto_closed_id = getattr(shift, "last_auto_closed_id", None)
+        self._last_rendered_auto_closed_id = auto_closed_id
+
+        if not auto_closed_id or auto_closed_id == self._dismissed_auto_closed_id:
+            return
+
+        msg = getattr(shift, "last_auto_closed_message", None) or (
+            "Your previous shift was automatically ended at 12:00 AM and counted as Missing Checkout."
+        )
+
+        banner = tk.Frame(
+            self.content_container,
+            bg=t["warning_bg"],
+            padx=14,
+            pady=10,
+            highlightbackground=t["warning"],
+            highlightthickness=1,
+        )
+        banner.pack(fill="x", pady=(0, 12))
+
+        text_col = tk.Frame(banner, bg=t["warning_bg"])
+        text_col.pack(side="left", fill="x", expand=True)
+
+        tk.Label(
+            text_col,
+            text="⚠ Previous Shift Auto-Ended at 12:00 AM (Missing Checkout)",
+            font=("Segoe UI", 9, "bold"),
+            fg=t["warning_fg"],
+            bg=t["warning_bg"],
+            anchor="w",
+        ).pack(anchor="w")
+
+        tk.Label(
+            text_col,
+            text=msg,
+            font=("Segoe UI", 8),
+            fg=t["text_main"],
+            bg=t["warning_bg"],
+            anchor="w",
+            wraplength=560,
+            justify="left",
+        ).pack(anchor="w", pady=(2, 0))
+
+        def _dismiss():
+            self._dismissed_auto_closed_id = auto_closed_id
+            self.show_view("overview")
+
+        tk.Button(
+            banner,
+            text="Dismiss",
+            font=("Segoe UI", 8, "bold"),
+            bg=t["bg_card"],
+            fg=t["warning_fg"],
+            activebackground=t["bg_card_hover"],
+            activeforeground=t["text_main"],
+            relief="flat",
+            bd=0,
+            padx=10,
+            pady=4,
+            cursor="hand2",
+            command=_dismiss,
+        ).pack(side="right", padx=(10, 0))
+
     def _render_shift_controls_card(self) -> None:
         """Renders interactive Shift Controls according to authoritative CRM shift status."""
         t = self.theme
@@ -1510,6 +1648,10 @@ class VaaniDashboard:
             status_text = "✓ SHIFT COMPLETED"
             status_bg = t["blue_bg"]
             status_fg = t["blue_fg"]
+        elif status == ShiftStatus.AUTO_CLOSED:
+            status_text = "⚠ AUTO-ENDED (12:00 AM)"
+            status_bg = t["warning_bg"]
+            status_fg = t["warning_fg"]
         else:
             status_text = "○ NOT STARTED"
             status_bg = t["bg_pill"]
@@ -1531,15 +1673,27 @@ class VaaniDashboard:
 
         if status == ShiftStatus.ACTIVE:
             cat_display = shift.current_category_name or "General Work"
+            target_sec = int(getattr(shift, "min_net_work_seconds", 28800) or 28800)
+            info_col = tk.Frame(action_row, bg=t["bg_card"])
+            info_col.pack(side="left")
+
             lbl_desc = tk.Label(
-                action_row,
-                text=f"Category: {cat_display}  ·  Net Work: {format_duration(shift.net_seconds)}",
-                font=("Segoe UI", 9),
-                fg=t["text_muted"],
+                info_col,
+                text=f"Category: {cat_display}  ·  Net Work: {format_duration(shift.net_seconds)} / {format_duration(target_sec)}",
+                font=("Segoe UI", 9, "bold"),
+                fg=t["text_main"],
                 bg=t["bg_card"],
             )
-            lbl_desc.pack(side="left")
+            lbl_desc.pack(anchor="w")
             self._overview_shift_desc_lbl = lbl_desc
+
+            tk.Label(
+                info_col,
+                text="Auto-ends at 12:00 AM IST if you forget to end shift (counted as Missing Checkout).",
+                font=("Segoe UI", 8),
+                fg=t["text_subtle"],
+                bg=t["bg_card"],
+            ).pack(anchor="w", pady=(2, 0))
 
             btn_frame = tk.Frame(action_row, bg=t["bg_card"])
             btn_frame.pack(side="right")
@@ -1609,15 +1763,26 @@ class VaaniDashboard:
 
         elif status == ShiftStatus.PAUSED:
             brk_display = shift.current_break_name or "Break"
+            info_col = tk.Frame(action_row, bg=t["bg_card"])
+            info_col.pack(side="left")
+
             lbl_desc = tk.Label(
-                action_row,
+                info_col,
                 text=f"Paused on {brk_display}  ·  Break Time: {format_duration(shift.break_seconds)}",
-                font=("Segoe UI", 9),
-                fg=t["text_muted"],
+                font=("Segoe UI", 9, "bold"),
+                fg=t["text_main"],
                 bg=t["bg_card"],
             )
-            lbl_desc.pack(side="left")
+            lbl_desc.pack(anchor="w")
             self._overview_shift_desc_lbl = lbl_desc
+
+            tk.Label(
+                info_col,
+                text="Auto-ends at 12:00 AM IST if not resumed/ended (counted as Missing Checkout).",
+                font=("Segoe UI", 8),
+                fg=t["text_subtle"],
+                bg=t["bg_card"],
+            ).pack(anchor="w", pady=(2, 0))
 
             btn_frame = tk.Frame(action_row, bg=t["bg_card"])
             btn_frame.pack(side="right")
@@ -1688,12 +1853,17 @@ class VaaniDashboard:
             self.btn_start_new.pack(side="left")
 
         else:
-            # Shift NOT started / None
+            # Shift NOT started / None / Auto-closed at midnight (ready to start today's shift)
+            start_hint = (
+                "Previous shift auto-ended at 12:00 AM (Missing Checkout). Ready to start today's shift."
+                if status == ShiftStatus.AUTO_CLOSED
+                else "Choose work category and start your shift to begin tracking."
+            )
             lbl_desc = tk.Label(
                 action_row,
-                text="Choose work category and start your shift to begin tracking.",
+                text=start_hint,
                 font=("Segoe UI", 9),
-                fg=t["text_muted"],
+                fg=t["warning_fg"] if status == ShiftStatus.AUTO_CLOSED else t["text_muted"],
                 bg=t["bg_card"],
             )
             lbl_desc.pack(side="left")
@@ -2267,6 +2437,55 @@ class VaaniDashboard:
             )
             tk.Label(row, text=str(val), font=("Segoe UI", 9, "bold"), fg=val_color, bg=t["bg_card"], anchor="w").pack(side="left", fill="x", expand=True)
 
+        # Account Logout Card (matching Vaani Mobile APK login/logout parity)
+        logout_card = tk.Frame(
+            self.content_container,
+            bg=t["bg_card"],
+            padx=20,
+            pady=14,
+            highlightbackground=t["border"],
+            highlightthickness=1,
+        )
+        logout_card.pack(fill="x", pady=(0, 12))
+
+        row_logout = tk.Frame(logout_card, bg=t["bg_card"])
+        row_logout.pack(fill="x")
+
+        logout_text_col = tk.Frame(row_logout, bg=t["bg_card"])
+        logout_text_col.pack(side="left", fill="x", expand=True)
+
+        tk.Label(
+            logout_text_col,
+            text="Account Sign Out (Logout)",
+            font=("Segoe UI", 9, "bold"),
+            fg=t["text_main"],
+            bg=t["bg_card"],
+        ).pack(anchor="w")
+
+        tk.Label(
+            logout_text_col,
+            text="Log out of your Vaani account and return to the Sign In screen (just like Vaani mobile app).",
+            font=("Segoe UI", 8),
+            fg=t["text_muted"],
+            bg=t["bg_card"],
+        ).pack(anchor="w", pady=(2, 0))
+
+        self.btn_account_logout = tk.Button(
+            row_logout,
+            text="Logout",
+            font=("Segoe UI", 9, "bold"),
+            bg=t["accent"],
+            fg="#FFFFFF",
+            activebackground=t["accent_hover"],
+            activeforeground="#FFFFFF",
+            relief="flat",
+            padx=16,
+            pady=6,
+            cursor="hand2",
+            command=self._on_logout_click,
+        )
+        self.btn_account_logout.pack(side="right", padx=(12, 0))
+
         # Shift-guarded Device Unpair (cannot unpair mid-shift to evade tracking)
         shift_status = self.state_machine.shift_info.status if self.state_machine else ShiftStatus.NONE
         shift_active_or_paused = shift_status in (ShiftStatus.ACTIVE, ShiftStatus.PAUSED)
@@ -2310,6 +2529,76 @@ class VaaniDashboard:
                 cursor="hand2",
                 command=self._on_unpair_click,
             ).pack(side="right")
+
+    def _on_logout_click(self) -> None:
+        """Logs the employee out cleanly and returns to the Sign In screen (matching Vaani mobile APK)."""
+        shift_status = self.state_machine.shift_info.status if self.state_machine else ShiftStatus.NONE
+        if shift_status in (ShiftStatus.ACTIVE, ShiftStatus.PAUSED):
+            choice = messagebox.askyesnocancel(
+                "Active Shift Running — Logout?",
+                "Your work shift is currently active.\n\n"
+                "• Click YES to log out of the desktop app now (your shift stays active until you end it or it auto-ends at 12:00 AM as Missing Checkout).\n"
+                "• Click NO to End Shift first.\n"
+                "• Click Cancel to stay logged in.",
+                parent=self.root,
+            )
+            if choice is None:
+                return
+            if choice is False:
+                self.show_view("overview")
+                self._on_end_shift_click()
+                return
+        else:
+            if not messagebox.askyesno(
+                "Confirm Logout",
+                "Are you sure you want to log out of Vaani Desktop Tracker?\n\n"
+                "You will be returned to the Sign In screen.",
+                parent=self.root,
+            ):
+                return
+
+        self.vm.logout(aggregator=self.aggregator)
+        if self.on_logout:
+            try:
+                self.on_logout()
+            except Exception as e:
+                logger.error(f"Error in on_logout callback: {e}", exc_info=True)
+        else:
+            messagebox.showinfo("Logged Out", "You have been logged out cleanly.", parent=self.root)
+            self._update_header_data()
+            self.show_view("account")
+
+    def notify_midnight_auto_end(self, shift_info: ShiftInfo) -> None:
+        """Thread-safe notification handler invoked when a shift auto-ends at 12:00 AM IST."""
+        if self._is_closed or self._is_closing:
+            return
+        auto_id = getattr(shift_info, "last_auto_closed_id", None)
+        msg = getattr(shift_info, "last_auto_closed_message", None) or (
+            "Your shift was automatically ended at 12:00 AM IST and counted as Missing Checkout."
+        )
+
+        def _apply():
+            if self._is_closed or self._is_closing:
+                return
+            self._update_header_data()
+            if self._current_tab == "overview":
+                self.show_view("overview")
+            if auto_id is None or self._notified_auto_closed_id != auto_id:
+                self._notified_auto_closed_id = auto_id
+                try:
+                    messagebox.showwarning(
+                        "Shift Auto-Ended at 12:00 AM",
+                        f"{msg}\n\nYou can start a fresh shift for the new day whenever you're ready.",
+                        parent=self.root,
+                    )
+                except Exception:
+                    pass
+
+        if hasattr(self, "root") and self.root:
+            try:
+                self.root.after(0, _apply)
+            except Exception:
+                pass
 
     def _on_unpair_click(self) -> None:
         """Revokes device token (best-effort) and unpairs workstation only when no shift is active."""
@@ -2649,8 +2938,12 @@ class VaaniDashboard:
             return
 
         current_shift_status = self.state_machine.shift_info.status
-        if self._last_rendered_shift_status is not None and current_shift_status != self._last_rendered_shift_status:
-            # Shift status changed externally (e.g. from CRM web/mobile); rebuild shift controls cleanly
+        current_auto_closed_id = getattr(self.state_machine.shift_info, "last_auto_closed_id", None)
+        if (
+            (self._last_rendered_shift_status is not None and current_shift_status != self._last_rendered_shift_status)
+            or (current_auto_closed_id != self._last_rendered_auto_closed_id)
+        ):
+            # Shift status or midnight auto-close alert changed externally; rebuild Overview cleanly
             self.show_view("overview")
             return
 
@@ -2666,8 +2959,9 @@ class VaaniDashboard:
             shift = self.state_machine.shift_info
             if shift.status == ShiftStatus.ACTIVE:
                 cat_display = shift.current_category_name or "General Work"
+                target_sec = int(getattr(shift, "min_net_work_seconds", 28800) or 28800)
                 self._overview_shift_desc_lbl.configure(
-                    text=f"Category: {cat_display}  ·  Net Work: {format_duration(shift.net_seconds)}"
+                    text=f"Category: {cat_display}  ·  Net Work: {format_duration(shift.net_seconds)} / {format_duration(target_sec)}"
                 )
             elif shift.status == ShiftStatus.PAUSED:
                 brk_display = shift.current_break_name or "Break"
@@ -2681,6 +2975,18 @@ class VaaniDashboard:
             return
 
         try:
+            # Enforce client-side 12:00 AM IST midnight cutoff check promptly on live dashboard
+            if (
+                self.state_machine
+                and self.state_machine.shift_info.is_past_midnight_cutoff()
+                and self.syncer
+                and hasattr(self.syncer, "check_midnight_cutoff")
+            ):
+                threading.Thread(
+                    target=self.syncer.check_midnight_cutoff,
+                    daemon=True,
+                    name="UiMidnightCutoffWorker",
+                ).start()
             self._update_header_data()
             self._refresh_overview_live_metrics()
         except Exception:

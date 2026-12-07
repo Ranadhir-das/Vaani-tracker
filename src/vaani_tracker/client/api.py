@@ -556,12 +556,25 @@ class VaaniApiClient:
         report_submitted = bool(raw_report.get("submitted", False))
         report_id = raw_report.get("id")
 
+        raw_auto_closed = data.get("last_auto_closed_session") or {}
+        auto_closed_id = raw_auto_closed.get("id")
+        auto_closed_date = raw_auto_closed.get("date")
+        auto_closed_msg = raw_auto_closed.get("message")
+        try:
+            min_net_work_seconds = int(data.get("min_net_work_seconds") or 28800)
+        except (ValueError, TypeError):
+            min_net_work_seconds = 28800
+
         common_extra = {
+            "min_net_work_seconds": min_net_work_seconds,
             "employee_role": emp_role,
             "employee_role_label": emp_role_label,
             "is_project_worker": is_project_worker,
             "today_work_report_submitted": report_submitted,
             "today_work_report_id": report_id,
+            "last_auto_closed_id": auto_closed_id,
+            "last_auto_closed_date": auto_closed_date,
+            "last_auto_closed_message": auto_closed_msg,
         }
 
         raw_session = data.get("session") or {}
@@ -574,6 +587,7 @@ class VaaniApiClient:
                 session_id=completed_sess.get("id"),
                 status=ShiftStatus.COMPLETED,
                 started_at=completed_sess.get("started_at"),
+                session_date=completed_sess.get("date"),
                 net_seconds=net_sec,
                 break_seconds=brk_sec,
                 current_break_name=None,
@@ -586,6 +600,8 @@ class VaaniApiClient:
                 session_id=None,
                 status=ShiftStatus.NOT_STARTED,
                 started_at=None,
+                session_date=None,
+                midnight_cutoff_at=None,
                 net_seconds=0,
                 break_seconds=0,
                 current_break_name=None,
@@ -612,6 +628,8 @@ class VaaniApiClient:
                 session_id=raw_session.get("id"),
                 status=shift_status,
                 started_at=raw_session.get("started_at"),
+                session_date=raw_session.get("date"),
+                midnight_cutoff_at=raw_session.get("midnight_cutoff_at"),
                 net_seconds=net_sec,
                 break_seconds=brk_sec,
                 current_break_name=brk_name,
@@ -778,6 +796,42 @@ class VaaniApiClient:
                 if key in data:
                     extra[key] = data[key]
             return False, ShiftInfo(status=ShiftStatus.NONE), extra
+
+    def logout_device(
+        self,
+        device_uuid: str,
+        token: str,
+        reason: str = "Employee logged out from desktop tracker",
+    ) -> Tuple[bool, Dict[str, Any]]:
+        """Logs out the current employee session cleanly on the backend (mobile APK parity).
+
+        Endpoint: POST /api/v1/desktop-tracker/logout/
+        Falls back to /device/revoke/ if connected to an older backend.
+        """
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "X-Device-Token": token,
+            "X-Device-UUID": device_uuid,
+        }
+        payload = {
+            "device_uuid": device_uuid,
+            "reason": (reason or "Employee logged out").strip()[:255],
+        }
+        status, data = self._make_request(
+            "/api/v1/desktop-tracker/logout/",
+            method="POST",
+            data=payload,
+            headers=headers,
+        )
+        if status in (200, 201, 204):
+            return True, data
+        if status == 404:
+            return self.revoke_device(device_uuid, token, reason=reason)
+        return False, {
+            "error": data.get("error") or f"HTTP_{status}",
+            "message": data.get("message") or f"Logout returned HTTP {status}",
+            "http_status": status,
+        }
 
     def revoke_device(
         self,

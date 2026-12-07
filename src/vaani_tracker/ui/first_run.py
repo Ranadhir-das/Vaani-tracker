@@ -44,11 +44,13 @@ class FirstRunWizard:
         api_client: Optional[VaaniApiClient] = None,
         on_complete: Optional[Callable[[], None]] = None,
         root: Optional[tk.Tk] = None,
+        start_at_login: bool = False,
     ):
         self.config = config
         self.auth_manager = auth_manager
         self.api_client = api_client or VaaniApiClient(config.backend_url)
         self.on_complete = on_complete
+        self._start_at_login = bool(start_at_login)
 
         self._current_step = 1
         self._is_pairing = False
@@ -64,7 +66,15 @@ class FirstRunWizard:
 
         self._setup_window()
         self._create_layout()
-        self.show_step(1)
+        if self._start_at_login:
+            if getattr(sys, "frozen", False):
+                prod_url = "https://vaaniapp.co.in"
+                self.config.backend_url = prod_url
+                self.api_client.backend_url = prod_url
+            self.show_step(3)
+            self._set_auth_method("CREDENTIALS")
+        else:
+            self.show_step(1)
 
     def _setup_window(self) -> None:
         """Sets up window geometry and icons."""
@@ -604,7 +614,9 @@ class FirstRunWizard:
             self.frame_credentials.pack(fill="x")
             self.entry_username.focus_set()
             if hasattr(self, "btn_pair"):
-                self.btn_pair.configure(text="Sign In & Bind Workstation 🔗")
+                self.btn_pair.configure(
+                    text="Sign In →" if self._start_at_login else "Sign In & Bind Workstation 🔗"
+                )
 
     def _on_pair_click(self) -> None:
         """Executes pairing or credential registration call in background worker thread."""
@@ -652,7 +664,8 @@ class FirstRunWizard:
 
             def _ui():
                 self._is_pairing = False
-                reset_text = "Pair Workstation 🔗" if auth_method == "PAIRING_CODE" else "Sign In & Bind Workstation 🔗"
+                creds_btn_text = "Sign In →" if self._start_at_login else "Sign In & Bind Workstation 🔗"
+                reset_text = "Pair Workstation 🔗" if auth_method == "PAIRING_CODE" else creds_btn_text
                 self.btn_pair.configure(text=reset_text, state="normal")
 
                 # Clear password input from UI immediately
@@ -680,7 +693,10 @@ class FirstRunWizard:
                             "machine_name": device_info.machine_name,
                             "device_uuid": device_info.device_uuid,
                         }
-                        self.show_step(4)
+                        if self._start_at_login:
+                            self._on_finish_click()
+                        else:
+                            self.show_step(4)
                     else:
                         self.lbl_pair_error.configure(
                             text="✗ Failed to securely store credentials or bind employee.",

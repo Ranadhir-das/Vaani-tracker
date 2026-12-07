@@ -1,11 +1,13 @@
 """Data models and type definitions for Vaani Desktop Tracker."""
 
 from dataclasses import dataclass, field, asdict
-from datetime import datetime, timezone
+from datetime import datetime, date, time as dt_time, timedelta, timezone
 from typing import List, Optional, Dict, Any
 import uuid
 
 from .constants import TrackerState, ShiftStatus, SyncStatus
+
+KOLKATA_FIXED_TZ = timezone(timedelta(hours=5, minutes=30))
 
 
 def current_utc_iso() -> str:
@@ -37,8 +39,11 @@ class ShiftInfo:
     session_id: Optional[int] = None
     status: ShiftStatus = ShiftStatus.NONE
     started_at: Optional[str] = None
+    session_date: Optional[str] = None
+    midnight_cutoff_at: Optional[str] = None
     net_seconds: int = 0
     break_seconds: int = 0
+    min_net_work_seconds: int = 28800
     current_break_name: Optional[str] = None
     current_category_name: Optional[str] = None
     server_time: Optional[str] = None
@@ -48,6 +53,9 @@ class ShiftInfo:
     is_project_worker: bool = False
     today_work_report_submitted: bool = False
     today_work_report_id: Optional[int] = None
+    last_auto_closed_id: Optional[int] = None
+    last_auto_closed_date: Optional[str] = None
+    last_auto_closed_message: Optional[str] = None
 
     @property
     def is_active(self) -> bool:
@@ -62,9 +70,47 @@ class ShiftInfo:
         return self.status == ShiftStatus.COMPLETED
 
     @property
+    def is_auto_closed(self) -> bool:
+        return self.status == ShiftStatus.AUTO_CLOSED
+
+    @property
     def is_tracking_eligible(self) -> bool:
-        """Tracking is only eligible when an authenticated shift is active."""
-        return self.is_active
+        """Tracking is only eligible when an authenticated shift is active and before 12:00 AM IST cutoff."""
+        return self.is_active and not self.is_past_midnight_cutoff()
+
+    def get_midnight_cutoff_utc(self) -> Optional[datetime]:
+        """Returns the authoritative 12:00 AM Asia/Kolkata cutoff as a UTC datetime."""
+        if self.midnight_cutoff_at:
+            try:
+                dt = datetime.fromisoformat(str(self.midnight_cutoff_at).replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                return dt.astimezone(timezone.utc)
+            except Exception:
+                pass
+        if self.session_date:
+            try:
+                s_date = date.fromisoformat(str(self.session_date)[:10])
+                next_day = s_date + timedelta(days=1)
+                local_midnight = datetime.combine(next_day, dt_time.min, tzinfo=KOLKATA_FIXED_TZ)
+                return local_midnight.astimezone(timezone.utc)
+            except Exception:
+                pass
+        return None
+
+    def is_past_midnight_cutoff(self, now_utc: Optional[datetime] = None) -> bool:
+        """Returns True if an open shift (ACTIVE/PAUSED) has crossed its 12:00 AM IST auto-end cutoff."""
+        if self.session_id is None or self.status not in (ShiftStatus.ACTIVE, ShiftStatus.PAUSED):
+            return False
+        cutoff = self.get_midnight_cutoff_utc()
+        if cutoff is None:
+            return False
+        current = now_utc or datetime.now(timezone.utc)
+        if current.tzinfo is None:
+            current = current.replace(tzinfo=timezone.utc)
+        else:
+            current = current.astimezone(timezone.utc)
+        return current >= cutoff
 
     def to_dict(self) -> Dict[str, Any]:
         d = asdict(self)

@@ -8,6 +8,7 @@ from typing import Any, Optional, Callable
 from ..client.api import VaaniApiClient
 from ..client.auth import DeviceAuthManager
 from ..config import TrackerConfig
+from ..constants import ShiftStatus
 from ..models import ShiftInfo, SyncResult
 from ..storage.queue import ActivityQueue
 from .state_machine import TrackingStateMachine
@@ -27,6 +28,7 @@ class BackgroundSyncer:
         state_machine: TrackingStateMachine,
         on_status_change: Optional[Callable[[], None]] = None,
         aggregator: Optional[Any] = None,
+        on_midnight_auto_end: Optional[Callable[[ShiftInfo], None]] = None,
     ):
         self.config = config
         self.api_client = api_client
@@ -35,12 +37,15 @@ class BackgroundSyncer:
         self.state_machine = state_machine
         self.on_status_change = on_status_change
         self.aggregator = aggregator
+        self.on_midnight_auto_end = on_midnight_auto_end
 
         self._running = False
         self._sync_worker_running = False
         self._heartbeat_worker_running = False
         self._lifecycle_lock = threading.RLock()
         self._sync_lock = threading.Lock()
+        self._midnight_lock = threading.Lock()
+        self._midnight_handled_session_id: Optional[int] = None
         self._sync_thread: Optional[threading.Thread] = None
         self._heartbeat_thread: Optional[threading.Thread] = None
         self._sync_event = threading.Event()
@@ -141,6 +146,77 @@ class BackgroundSyncer:
     def trigger_immediate_sync(self) -> None:
         """Wakes up the sync worker to immediately process queued buckets."""
         self._sync_event.set()
+
+    def check_midnight_cutoff(self) -> bool:
+        """Enforces automatic 12:00 AM IST shift auto-end when an open shift crosses midnight.
+
+        Returns True if a midnight cutoff auto-end was triggered for the current open session.
+        """
+        shift = self.state_machine.shift_info
+        if not shift.is_past_midnight_cutoff():
+            return False
+
+        session_id = shift.session_id
+        with self._midnight_lock:
+            if session_id is not None and self._midnight_handled_session_id == session_id:
+                return False
+            self._midnight_handled_session_id = session_id
+
+        logger.warning(
+            f"Midnight 12:00 AM IST cutoff crossed for open shift session {session_id} ({shift.session_date}). "
+            "Auto-ending local tracking and syncing Missing Checkout state with Vaani CRM."
+        )
+
+        # 1. Halt local tracking immediately and persist any final pre-midnight activity bucket
+        try:
+            self.state_machine.evaluate_state()
+        except Exception as e:
+            logger.debug(f"Error evaluating state at midnight cutoff: {e}")
+
+        if self.aggregator is not None and hasattr(self.aggregator, "close_current_bucket"):
+            try:
+                self.aggregator.close_current_bucket()
+            except Exception as e:
+                logger.debug(f"Error closing bucket at midnight cutoff: {e}")
+
+        # 2. Immediately poll backend so server marks session AUTO_CLOSED / MIDNIGHT_CUTOFF (Missing Checkout)
+        synced_from_server = False
+        try:
+            synced_from_server = self.heartbeat_now()
+        except Exception as e:
+            logger.debug(f"Midnight cutoff heartbeat failed (will retry when online): {e}")
+
+        # 3. If offline at 12:00 AM, transition local state cleanly to AUTO_CLOSED with Missing Checkout notice
+        if not synced_from_server:
+            date_label = shift.session_date or "previous day"
+            auto_closed_shift = ShiftInfo(
+                session_id=None,
+                status=ShiftStatus.AUTO_CLOSED,
+                started_at=shift.started_at,
+                session_date=shift.session_date,
+                net_seconds=shift.net_seconds,
+                break_seconds=shift.break_seconds,
+                min_net_work_seconds=shift.min_net_work_seconds,
+                employee_role=shift.employee_role,
+                employee_role_label=shift.employee_role_label,
+                is_project_worker=shift.is_project_worker,
+                today_work_report_submitted=False,
+                today_work_report_id=None,
+                last_auto_closed_id=session_id,
+                last_auto_closed_date=shift.session_date,
+                last_auto_closed_message=(
+                    f"Shift on {date_label} was automatically ended at 12:00 AM and counted as Missing Checkout."
+                ),
+            )
+            self.state_machine.update_shift_status(auto_closed_shift)
+            if self.on_midnight_auto_end:
+                try:
+                    self.on_midnight_auto_end(auto_closed_shift)
+                except Exception:
+                    pass
+
+        self.trigger_immediate_sync()
+        return True
 
     def sync_pending_now(self) -> SyncResult:
         """Synchronizes pending buckets immediately in current thread.
@@ -475,8 +551,27 @@ class BackgroundSyncer:
         )
 
         if online:
+            prev_shift = self.state_machine.shift_info
             self.state_machine.set_connected(True)
             self.state_machine.update_shift_status(shift_info)
+
+            # Detect live server-side 12:00 AM midnight auto-close transition
+            if (
+                prev_shift.session_id is not None
+                and prev_shift.status in (ShiftStatus.ACTIVE, ShiftStatus.PAUSED)
+                and shift_info.status in (ShiftStatus.NOT_STARTED, ShiftStatus.AUTO_CLOSED, ShiftStatus.NONE)
+                and shift_info.last_auto_closed_id == prev_shift.session_id
+            ):
+                logger.warning(
+                    f"Server auto-ended shift {prev_shift.session_id} at 12:00 AM IST (Missing Checkout)."
+                )
+                with self._midnight_lock:
+                    self._midnight_handled_session_id = prev_shift.session_id
+                if self.on_midnight_auto_end:
+                    try:
+                        self.on_midnight_auto_end(shift_info)
+                    except Exception:
+                        pass
 
             # Enforce authoritative server tracking policy overrides (anti-tamper)
             policy_changed = False
@@ -570,7 +665,8 @@ class BackgroundSyncer:
             if not self._running or not self._heartbeat_worker_running:
                 break
             try:
-                self.heartbeat_now()
+                if not self.check_midnight_cutoff():
+                    self.heartbeat_now()
             except Exception as e:
                 logger.error(f"Error in heartbeat loop: {e}", exc_info=True)
 

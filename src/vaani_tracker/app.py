@@ -24,7 +24,7 @@ from .client.auth import DeviceAuthManager
 from .core.aggregator import ActivityAggregator
 from .core.state_machine import TrackingStateMachine
 from .core.syncer import BackgroundSyncer
-from .models import DeviceInfo
+from .models import DeviceInfo, ShiftInfo
 from .storage.queue import ActivityQueue
 from .ui.tray import VaaniTrayApp
 from .ui.dashboard import VaaniDashboard
@@ -307,6 +307,8 @@ class VaaniTrackerApp:
         self.enable_app_mutex = enable_app_mutex
 
         self._running = False
+        self._relogin_requested = False
+        self._relogin_lock = threading.Lock()
         self._shutdown_lock = threading.Lock()
         self._shutdown_event = threading.Event()
         self._teardown_started = False
@@ -366,6 +368,7 @@ class VaaniTrackerApp:
             auth_manager=self.auth_manager,
             state_machine=self.state_machine,
             aggregator=self.aggregator,
+            on_midnight_auto_end=self._on_midnight_auto_end,
         )
 
         # Initialize UI
@@ -385,6 +388,7 @@ class VaaniTrackerApp:
             on_exit=self._on_tray_exit,
             on_open_dashboard=self.show_dashboard,
             on_open_work_report=self.show_work_report,
+            on_logout=self._on_tray_logout,
             auth_manager=self.auth_manager,
         )
 
@@ -399,6 +403,56 @@ class VaaniTrackerApp:
         """Handles user clicking 'Exit Tracker' in the system tray menu."""
         logger.info("Exit requested from system tray.")
         self.request_stop(wait=False)
+
+    def _on_tray_logout(self) -> None:
+        """Brings dashboard forward and opens the Logout confirmation flow from system tray."""
+        logger.info("Logout requested from system tray.")
+
+        def _trigger_ui_logout():
+            if self.dashboard and not getattr(self.dashboard, "_is_closed", True):
+                try:
+                    self.dashboard.show()
+                    self.dashboard._on_logout_click()
+                except Exception as e:
+                    logger.error(f"Error initiating logout from tray: {e}", exc_info=True)
+
+        if self.dashboard and getattr(self.dashboard, "root", None):
+            try:
+                self.dashboard.root.after(0, _trigger_ui_logout)
+                return
+            except Exception:
+                pass
+        self.request_logout_and_relogin()
+
+    def _on_midnight_auto_end(self, shift_info: ShiftInfo) -> None:
+        """Notifies dashboard when a forgotten shift auto-ends at 12:00 AM IST."""
+        if self.dashboard and hasattr(self.dashboard, "notify_midnight_auto_end"):
+            try:
+                self.dashboard.notify_midnight_auto_end(shift_info)
+            except Exception as e:
+                logger.debug(f"Error forwarding midnight auto-end alert to dashboard: {e}")
+
+    def request_logout_and_relogin(self) -> None:
+        """Stops current user's active workers & dashboard cleanly and transitions in-app back to Sign In."""
+        with self._relogin_lock:
+            if self._shutdown_event.is_set() or not self._running:
+                return
+            self._relogin_requested = True
+
+        logger.info("Employee logged out — transitioning back to Sign In screen.")
+        try:
+            self.syncer.stop(timeout=2.0)
+        except Exception as e:
+            logger.debug(f"Error stopping syncer during logout transition: {e}")
+        try:
+            self.tray.stop(timeout=2.0)
+        except Exception as e:
+            logger.debug(f"Error stopping tray during logout transition: {e}")
+        if self.dashboard:
+            try:
+                self.dashboard.request_close()
+            except Exception as e:
+                logger.debug(f"Error closing dashboard during logout transition: {e}")
 
     def consume_pending_activation(self) -> bool:
         """Atomically consumes and clears any pending activation request.
@@ -658,96 +712,13 @@ class VaaniTrackerApp:
         logger.info(f"Target Backend: {self.config.backend_url}")
 
         self._running = True
+        self._relogin_requested = False
         self._shutdown_event.clear()
         self._teardown_started = False
         self._teardown_completed = False
         self._teardown_thread = None
 
         try:
-            # If unauthenticated, show guided setup wizard before starting background workers
-            if not self.headless and not self.auth_manager.is_authenticated():
-                logger.info("Workstation unauthenticated. Launching First-Run Pairing Wizard...")
-                import tkinter as tk
-                wizard_root = tk.Tk()
-                self._wizard_root = wizard_root
-                wizard = FirstRunWizard(
-                    config=self.config,
-                    auth_manager=self.auth_manager,
-                    api_client=self.api_client,
-                    root=wizard_root,
-                )
-
-                def _restore_wizard():
-                    if hasattr(self, "_wizard_root") and self._wizard_root:
-                        try:
-                            if hasattr(self._wizard_root, "winfo_exists") and not self._wizard_root.winfo_exists():
-                                self._wizard_root = None
-                                return
-                            self._wizard_root.deiconify()
-                            self._wizard_root.state("normal")
-                            self._wizard_root.lift()
-                            self._wizard_root.focus_force()
-                        except Exception as e:
-                            logger.error(f"Error during wizard window restoration: {e}", exc_info=True)
-
-                self._setup_activation_poller(wizard_root, _restore_wizard, poll_interval_ms=200)
-
-                # Ensure external activation callback is registered on session notifier
-                self.session_notifier.on_activate(self._handle_external_activation)
-
-                # Start session notifier so notification window is ready before entering blocking mainloop
-                if not self.session_notifier.start():
-                    logger.error("Failed to start WindowsSessionNotifier before wizard display.")
-                    self._wizard_root = None
-                    self.clear_pending_activation()
-                    try:
-                        wizard_root.destroy()
-                    except Exception:
-                        pass
-                    self._running = False
-                    self._lock.release()
-                    raise RuntimeError("Failed to start WindowsSessionNotifier")
-
-                # Enter blocking Tkinter event loop
-                wizard_root.mainloop()
-                self._wizard_root = None
-                self._active_ui_root = None
-                self._active_ui_restore_func = None
-
-                # If user cancelled wizard without completing pairing, cancel startup cleanly
-                if not self.auth_manager.is_authenticated() or not wizard.completed:
-                    logger.info("First-run pairing was not completed by user. Cancelling tracker startup.")
-                    self._running = False
-                    self.clear_pending_activation()
-                    self.session_notifier.stop(timeout=2.0)
-                    self._lock.release()
-                    if hasattr(self, "_file_handler") and self._file_handler:
-                        try:
-                            logging.getLogger().removeHandler(self._file_handler)
-                            self._file_handler.close()
-                            self._file_handler = None
-                        except Exception:
-                            pass
-                    return False
-
-            # Start Windows event listeners
-            if not self.session_notifier.start():
-                raise RuntimeError("Failed to start WindowsSessionNotifier")
-            if not self.power_notifier.start():
-                raise RuntimeError("Failed to start WindowsPowerNotifier")
-
-            # Start background sync & heartbeat
-            self.syncer.start()
-
-            # Start 1-second aggregator ticking thread if requested
-            if start_tick_thread:
-                self._tick_thread = threading.Thread(
-                    target=self._run_tick_loop,
-                    daemon=True,
-                    name="VaaniAggregatorTickThread",
-                )
-                self._tick_thread.start()
-
             # Register OS signal handlers for graceful exit
             try:
                 signal.signal(signal.SIGINT, lambda *_: self.stop())
@@ -755,33 +726,138 @@ class VaaniTrackerApp:
             except Exception:
                 pass
 
-            # Start UI (system tray and main dashboard)
-            if not self.headless:
-                import tkinter as tk
+            relogin_mode = False
+            while self._running and not self._shutdown_event.is_set():
+                # If unauthenticated, show guided setup / Sign In window before starting background workers
+                if not self.headless and not self.auth_manager.is_authenticated():
+                    logger.info(
+                        "Launching Sign In window..." if relogin_mode else "Workstation unauthenticated. Launching First-Run Pairing Wizard..."
+                    )
+                    import tkinter as tk
+                    wizard_root = tk.Tk()
+                    self._wizard_root = wizard_root
+                    wizard = FirstRunWizard(
+                        config=self.config,
+                        auth_manager=self.auth_manager,
+                        api_client=self.api_client,
+                        root=wizard_root,
+                        start_at_login=relogin_mode,
+                    )
 
-                # Start system tray in background thread
-                self.tray.run_detached()
+                    def _restore_wizard():
+                        if hasattr(self, "_wizard_root") and self._wizard_root:
+                            try:
+                                if hasattr(self._wizard_root, "winfo_exists") and not self._wizard_root.winfo_exists():
+                                    self._wizard_root = None
+                                    return
+                                self._wizard_root.deiconify()
+                                self._wizard_root.state("normal")
+                                self._wizard_root.lift()
+                                self._wizard_root.focus_force()
+                            except Exception as e:
+                                logger.error(f"Error during wizard window restoration: {e}", exc_info=True)
 
-                # Run main desktop dashboard on main thread
-                root = tk.Tk()
-                self.dashboard = VaaniDashboard(
-                    config=self.config,
-                    state_machine=self.state_machine,
-                    syncer=self.syncer,
-                    queue=self.queue,
-                    auth_manager=self.auth_manager,
-                    on_exit=self.stop,
-                    root=root,
-                    aggregator=self.aggregator,
-                )
-                self._setup_activation_poller(root, self.dashboard.show, poll_interval_ms=200)
-                logger.info("Desktop Dashboard interface started.")
-                root.mainloop()
+                    self._setup_activation_poller(wizard_root, _restore_wizard, poll_interval_ms=200)
 
-                # Mainloop has unblocked on main thread; run orderly teardown
-                self._execute_teardown()
-            else:
-                logger.info("Running in headless mode (no system tray or dashboard).")
+                    # Ensure external activation callback is registered on session notifier
+                    self.session_notifier.on_activate(self._handle_external_activation)
+
+                    # Start session notifier so notification window is ready before entering blocking mainloop
+                    if not self.session_notifier.start():
+                        logger.error("Failed to start WindowsSessionNotifier before wizard display.")
+                        self._wizard_root = None
+                        self.clear_pending_activation()
+                        try:
+                            wizard_root.destroy()
+                        except Exception:
+                            pass
+                        self._running = False
+                        self._lock.release()
+                        raise RuntimeError("Failed to start WindowsSessionNotifier")
+
+                    # Enter blocking Tkinter event loop
+                    wizard_root.mainloop()
+                    self._wizard_root = None
+                    self._active_ui_root = None
+                    self._active_ui_restore_func = None
+
+                    # If user cancelled wizard/login without signing in, exit cleanly
+                    if not self.auth_manager.is_authenticated() or not wizard.completed:
+                        logger.info("Sign-in / pairing was not completed by user. Stopping tracker cleanly.")
+                        if relogin_mode:
+                            self._execute_teardown()
+                            return True
+                        self._running = False
+                        self.clear_pending_activation()
+                        self.session_notifier.stop(timeout=2.0)
+                        self._lock.release()
+                        if hasattr(self, "_file_handler") and self._file_handler:
+                            try:
+                                logging.getLogger().removeHandler(self._file_handler)
+                                self._file_handler.close()
+                                self._file_handler = None
+                            except Exception:
+                                pass
+                        return False
+
+                # Start Windows event listeners
+                if not self.session_notifier.start():
+                    raise RuntimeError("Failed to start WindowsSessionNotifier")
+                if not self.power_notifier.start():
+                    raise RuntimeError("Failed to start WindowsPowerNotifier")
+
+                # Start background sync & heartbeat
+                self.syncer.start()
+
+                # Start 1-second aggregator ticking thread if requested and not already alive
+                if start_tick_thread and (self._tick_thread is None or not self._tick_thread.is_alive()):
+                    self._tick_thread = threading.Thread(
+                        target=self._run_tick_loop,
+                        daemon=True,
+                        name="VaaniAggregatorTickThread",
+                    )
+                    self._tick_thread.start()
+
+                # Start UI (system tray and main dashboard)
+                if not self.headless:
+                    import tkinter as tk
+
+                    # Start system tray in background thread
+                    self.tray.run_detached()
+
+                    # Run main desktop dashboard on main thread
+                    root = tk.Tk()
+                    self.dashboard = VaaniDashboard(
+                        config=self.config,
+                        state_machine=self.state_machine,
+                        syncer=self.syncer,
+                        queue=self.queue,
+                        auth_manager=self.auth_manager,
+                        on_exit=self.stop,
+                        on_logout=self.request_logout_and_relogin,
+                        root=root,
+                        aggregator=self.aggregator,
+                    )
+                    self._setup_activation_poller(root, self.dashboard.show, poll_interval_ms=200)
+                    logger.info("Desktop Dashboard interface started.")
+                    root.mainloop()
+                    self.dashboard = None
+
+                    with self._relogin_lock:
+                        should_relogin = self._relogin_requested
+                        self._relogin_requested = False
+
+                    if should_relogin and self._running and not self._shutdown_event.is_set():
+                        # Loop cleanly back to the Sign In screen in-app
+                        relogin_mode = True
+                        continue
+
+                    # Mainloop has unblocked for exit; run orderly teardown
+                    self._execute_teardown()
+                    break
+                else:
+                    logger.info("Running in headless mode (no system tray or dashboard).")
+                    break
 
             return True
         except Exception as e:
@@ -1026,6 +1102,12 @@ class VaaniTrackerApp:
                 elapsed_seconds = min(elapsed_seconds, float(self.aggregator.bucket_duration_seconds))
 
             try:
+                if self.state_machine.shift_info.is_past_midnight_cutoff():
+                    threading.Thread(
+                        target=self.syncer.check_midnight_cutoff,
+                        daemon=True,
+                        name="TickMidnightCutoffWorker",
+                    ).start()
                 self.aggregator.tick(elapsed_seconds=elapsed_seconds)
             except Exception as e:
                 logger.error(f"Error in aggregator tick: {e}", exc_info=True)
