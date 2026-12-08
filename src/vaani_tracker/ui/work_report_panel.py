@@ -17,6 +17,11 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from typing import Any, Callable, Dict, List, Optional
 
+from .dpi import (
+    bind_dynamic_wraplength,
+    fit_and_center_window,
+    make_scrollable_frame,
+)
 from ..core.work_report import (
     PROJECT_WORK_STATUSES,
     encode_work_photo_base64,
@@ -1251,14 +1256,19 @@ class WorkReportPanel:
         t = self.dashboard.theme
         dlg = tk.Toplevel(self.dashboard.root)
         dlg.title("Create New Project")
-        dlg.geometry("460x360")
-        dlg.resizable(False, False)
         dlg.configure(bg=t["bg_card"])
         dlg.transient(self.dashboard.root)
         dlg.grab_set()
 
-        body = tk.Frame(dlg, bg=t["bg_card"], padx=20, pady=16)
-        body.pack(fill="both", expand=True)
+        # Pinned footer packed FIRST so Create Project / Cancel buttons never clip at any DPI
+        footer_wrap = tk.Frame(dlg, bg=t["bg_card"])
+        footer_wrap.pack(side="bottom", fill="x")
+        tk.Frame(footer_wrap, bg=t["border"], height=1).pack(side="top", fill="x")
+        btn_bar = tk.Frame(footer_wrap, bg=t["bg_card"], padx=20, pady=12)
+        btn_bar.pack(side="top", fill="x")
+
+        scroll_wrap, _canvas, body = make_scrollable_frame(dlg, bg=t["bg_card"], pad_x=20, pad_y=16)
+        scroll_wrap.pack(side="top", fill="both", expand=True)
 
         tk.Label(body, text="New Project", font=("Segoe UI", 12, "bold"), fg=t["text_main"], bg=t["bg_card"]).pack(anchor="w", pady=(0, 10))
 
@@ -1286,11 +1296,9 @@ class WorkReportPanel:
         desc_txt = tk.Text(body, height=4, font=("Segoe UI", 9), bg=t["bg_input"], fg=t["text_main"], relief="flat", highlightbackground=t["border"], highlightthickness=1, wrap="word", padx=6, pady=4)
         desc_txt.pack(fill="x", pady=(2, 8))
 
-        lbl_err = tk.Label(body, text="", font=("Segoe UI", 8, "bold"), fg=t["danger"], bg=t["bg_card"])
-        lbl_err.pack(anchor="w", pady=(0, 6))
-
-        btn_bar = tk.Frame(body, bg=t["bg_card"])
-        btn_bar.pack(fill="x", side="bottom")
+        lbl_err = tk.Label(body, text="", font=("Segoe UI", 8, "bold"), fg=t["danger"], bg=t["bg_card"], justify="left", anchor="w", wraplength=400)
+        lbl_err.pack(fill="x", anchor="w", pady=(0, 6))
+        bind_dynamic_wraplength(body, [lbl_err], pad=40)
 
         def _submit():
             title = title_var.get().strip()
@@ -1331,31 +1339,42 @@ class WorkReportPanel:
 
             threading.Thread(target=_worker, daemon=True, name="CreateProjectWorker").start()
 
-        tk.Button(btn_bar, text="Cancel", font=("Segoe UI", 9), bg=t["bg_pill"], fg=t["text_muted"], relief="flat", padx=14, pady=5, command=dlg.destroy).pack(side="right", padx=(8, 0))
-        btn_ok = tk.Button(btn_bar, text="Create Project", font=("Segoe UI", 9, "bold"), bg=t["accent"], fg="#FFFFFF", relief="flat", padx=14, pady=5, cursor="hand2", command=_submit)
+        tk.Button(btn_bar, text="Cancel", font=("Segoe UI", 9), bg=t["bg_pill"], fg=t["text_muted"], relief="flat", padx=14, pady=6, command=dlg.destroy).pack(side="right", padx=(8, 0))
+        btn_ok = tk.Button(btn_bar, text="Create Project", font=("Segoe UI", 9, "bold"), bg=t["accent"], fg="#FFFFFF", relief="flat", padx=14, pady=6, cursor="hand2", command=_submit)
         btn_ok.pack(side="right")
+
+        fit_and_center_window(dlg, base_w=490, base_h=410, min_w=400, min_h=330, resizable=True, parent=self.dashboard.root)
 
     def _open_due_date_extension_dialog(self, proj: Dict[str, Any]) -> None:
         t = self.dashboard.theme
         dlg = tk.Toplevel(self.dashboard.root)
         dlg.title(f"Extend Due Date — {proj['title']}")
-        dlg.geometry("460x300")
-        dlg.resizable(False, False)
         dlg.configure(bg=t["bg_card"])
         dlg.transient(self.dashboard.root)
         dlg.grab_set()
 
-        body = tk.Frame(dlg, bg=t["bg_card"], padx=20, pady=16)
-        body.pack(fill="both", expand=True)
+        # Pinned footer packed FIRST so Submit Request / Cancel buttons never clip at any DPI
+        footer_wrap = tk.Frame(dlg, bg=t["bg_card"])
+        footer_wrap.pack(side="bottom", fill="x")
+        tk.Frame(footer_wrap, bg=t["border"], height=1).pack(side="top", fill="x")
+        btn_bar = tk.Frame(footer_wrap, bg=t["bg_card"], padx=20, pady=12)
+        btn_bar.pack(side="top", fill="x")
 
-        tk.Label(body, text=f"Request Due-Date Extension", font=("Segoe UI", 11, "bold"), fg=t["text_main"], bg=t["bg_card"]).pack(anchor="w")
-        tk.Label(
+        scroll_wrap, _canvas, body = make_scrollable_frame(dlg, bg=t["bg_card"], pad_x=20, pad_y=16)
+        scroll_wrap.pack(side="top", fill="both", expand=True)
+
+        tk.Label(body, text="Request Due-Date Extension", font=("Segoe UI", 11, "bold"), fg=t["text_main"], bg=t["bg_card"]).pack(anchor="w")
+        lbl_proj = tk.Label(
             body,
             text=f"Project: {proj['title']}  ·  Current Due: {proj.get('due_date') or 'Not set'}",
             font=("Segoe UI", 8),
             fg=t["text_muted"],
             bg=t["bg_card"],
-        ).pack(anchor="w", pady=(2, 10))
+            justify="left",
+            anchor="w",
+            wraplength=420,
+        )
+        lbl_proj.pack(fill="x", anchor="w", pady=(2, 10))
 
         default_date = (date.today() + timedelta(days=5)).isoformat()
         tk.Label(body, text="Requested New Due Date (YYYY-MM-DD) *", font=("Segoe UI", 8, "bold"), fg=t["text_muted"], bg=t["bg_card"]).pack(anchor="w")
@@ -1366,11 +1385,9 @@ class WorkReportPanel:
         reason_txt = tk.Text(body, height=4, font=("Segoe UI", 9), bg=t["bg_input"], fg=t["text_main"], relief="flat", highlightbackground=t["border"], highlightthickness=1, wrap="word", padx=6, pady=4)
         reason_txt.pack(fill="x", pady=(2, 6))
 
-        lbl_err = tk.Label(body, text="", font=("Segoe UI", 8, "bold"), fg=t["danger"], bg=t["bg_card"])
-        lbl_err.pack(anchor="w", pady=(0, 6))
-
-        btn_bar = tk.Frame(body, bg=t["bg_card"])
-        btn_bar.pack(fill="x", side="bottom")
+        lbl_err = tk.Label(body, text="", font=("Segoe UI", 8, "bold"), fg=t["danger"], bg=t["bg_card"], justify="left", anchor="w", wraplength=420)
+        lbl_err.pack(fill="x", anchor="w", pady=(0, 6))
+        bind_dynamic_wraplength(body, [lbl_proj, lbl_err], pad=40)
 
         def _submit():
             ok_d, clean_d, err_d = validate_iso_date(date_var.get())
@@ -1403,9 +1420,11 @@ class WorkReportPanel:
 
             threading.Thread(target=_worker, daemon=True, name="DueDateExtWorker").start()
 
-        tk.Button(btn_bar, text="Cancel", font=("Segoe UI", 9), bg=t["bg_pill"], fg=t["text_muted"], relief="flat", padx=14, pady=5, command=dlg.destroy).pack(side="right", padx=(8, 0))
-        btn_ok = tk.Button(btn_bar, text="Submit Request", font=("Segoe UI", 9, "bold"), bg=t["accent"], fg="#FFFFFF", relief="flat", padx=14, pady=5, cursor="hand2", command=_submit)
+        tk.Button(btn_bar, text="Cancel", font=("Segoe UI", 9), bg=t["bg_pill"], fg=t["text_muted"], relief="flat", padx=14, pady=6, command=dlg.destroy).pack(side="right", padx=(8, 0))
+        btn_ok = tk.Button(btn_bar, text="Submit Request", font=("Segoe UI", 9, "bold"), bg=t["accent"], fg="#FFFFFF", relief="flat", padx=14, pady=6, cursor="hand2", command=_submit)
         btn_ok.pack(side="right")
+
+        fit_and_center_window(dlg, base_w=490, base_h=350, min_w=400, min_h=290, resizable=True, parent=self.dashboard.root)
 
     # ------------------------------------------------------------------
     # SUBTAB 3: REPORT & SHIFT REQUEST HISTORY
@@ -1500,14 +1519,19 @@ def open_early_end_request_dialog(
     t = dashboard.theme
     dlg = tk.Toplevel(dashboard.root)
     dlg.title("Request Early Shift End")
-    dlg.geometry("470x310")
-    dlg.resizable(False, False)
     dlg.configure(bg=t["bg_card"])
     dlg.transient(dashboard.root)
     dlg.grab_set()
 
-    body = tk.Frame(dlg, bg=t["bg_card"], padx=20, pady=16)
-    body.pack(fill="both", expand=True)
+    # Pinned footer packed FIRST so Submit Request / Cancel buttons never clip at any DPI
+    footer_wrap = tk.Frame(dlg, bg=t["bg_card"])
+    footer_wrap.pack(side="bottom", fill="x")
+    tk.Frame(footer_wrap, bg=t["border"], height=1).pack(side="top", fill="x")
+    btn_bar = tk.Frame(footer_wrap, bg=t["bg_card"], padx=20, pady=12)
+    btn_bar.pack(side="top", fill="x")
+
+    scroll_wrap, _canvas, body = make_scrollable_frame(dlg, bg=t["bg_card"], pad_x=20, pad_y=16)
+    scroll_wrap.pack(side="top", fill="both", expand=True)
 
     tk.Label(
         body,
@@ -1517,7 +1541,7 @@ def open_early_end_request_dialog(
         bg=t["bg_card"],
     ).pack(anchor="w")
 
-    tk.Label(
+    lbl_policy = tk.Label(
         body,
         text=policy_message,
         font=("Segoe UI", 8),
@@ -1525,9 +1549,11 @@ def open_early_end_request_dialog(
         bg=t["warning_bg"],
         padx=10,
         pady=6,
-        wraplength=410,
+        wraplength=420,
         justify="left",
-    ).pack(fill="x", pady=(8, 10))
+        anchor="w",
+    )
+    lbl_policy.pack(fill="x", pady=(8, 10))
 
     tk.Label(
         body,
@@ -1554,11 +1580,9 @@ def open_early_end_request_dialog(
     reason_txt.pack(fill="x", pady=(3, 6))
     reason_txt.focus_set()
 
-    lbl_err = tk.Label(body, text="", font=("Segoe UI", 8, "bold"), fg=t["danger"], bg=t["bg_card"])
-    lbl_err.pack(anchor="w", pady=(0, 6))
-
-    btn_bar = tk.Frame(body, bg=t["bg_card"])
-    btn_bar.pack(fill="x", side="bottom")
+    lbl_err = tk.Label(body, text="", font=("Segoe UI", 8, "bold"), fg=t["danger"], bg=t["bg_card"], justify="left", anchor="w", wraplength=420)
+    lbl_err.pack(fill="x", anchor="w", pady=(0, 6))
+    bind_dynamic_wraplength(body, [lbl_policy, lbl_err], pad=44)
 
     def _submit():
         reason = reason_txt.get("1.0", "end-1c").strip()
@@ -1590,6 +1614,8 @@ def open_early_end_request_dialog(
 
         threading.Thread(target=_worker, daemon=True, name="EarlyEndRequestWorker").start()
 
-    tk.Button(btn_bar, text="Cancel", font=("Segoe UI", 9), bg=t["bg_pill"], fg=t["text_muted"], relief="flat", padx=14, pady=5, command=dlg.destroy).pack(side="right", padx=(8, 0))
-    btn_ok = tk.Button(btn_bar, text="Submit Request", font=("Segoe UI", 9, "bold"), bg=t["accent"], fg="#FFFFFF", relief="flat", padx=14, pady=5, cursor="hand2", command=_submit)
+    tk.Button(btn_bar, text="Cancel", font=("Segoe UI", 9), bg=t["bg_pill"], fg=t["text_muted"], relief="flat", padx=14, pady=6, command=dlg.destroy).pack(side="right", padx=(8, 0))
+    btn_ok = tk.Button(btn_bar, text="Submit Request", font=("Segoe UI", 9, "bold"), bg=t["accent"], fg="#FFFFFF", relief="flat", padx=14, pady=6, cursor="hand2", command=_submit)
     btn_ok.pack(side="right")
+
+    fit_and_center_window(dlg, base_w=500, base_h=360, min_w=420, min_h=300, resizable=True, parent=dashboard.root)

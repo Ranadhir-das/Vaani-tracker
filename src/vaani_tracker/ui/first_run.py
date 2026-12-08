@@ -15,6 +15,12 @@ from ..constants import APP_VERSION
 from ..client.api import VaaniApiClient
 from ..client.auth import DeviceAuthManager
 from ..models import DeviceInfo
+from .dpi import (
+    bind_dynamic_wraplength,
+    fit_and_center_window,
+    make_scrollable_frame,
+    scale_px,
+)
 from .icons import get_asset_path
 
 logger = logging.getLogger(__name__)
@@ -76,11 +82,18 @@ class FirstRunWizard:
         else:
             self.show_step(1)
 
+        fit_and_center_window(
+            self.root,
+            base_w=720,
+            base_h=600,
+            min_w=540,
+            min_h=440,
+            resizable=True,
+        )
+
     def _setup_window(self) -> None:
-        """Sets up window geometry and icons."""
+        """Sets up window title, colors, icon, and close interception."""
         self.root.title("Vaani Desktop Tracker · Setup & Pairing")
-        self.root.geometry("680x560")
-        self.root.resizable(False, False)
         self.root.configure(bg=BG_DARK)
 
         ico_path = get_asset_path("vaani.ico")
@@ -89,16 +102,6 @@ class FirstRunWizard:
                 self.root.iconbitmap(str(ico_path))
             except Exception:
                 pass
-
-        # Center on screen
-        self.root.update_idletasks()
-        w = self.root.winfo_width()
-        h = self.root.winfo_height()
-        sw = self.root.winfo_screenwidth()
-        sh = self.root.winfo_screenheight()
-        x = (sw - w) // 2
-        y = (sh - h) // 2
-        self.root.geometry(f"{w}x{h}+{x}+{y}")
 
         # Intercept window close to cancel cleanly without running the dashboard
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -127,7 +130,8 @@ class FirstRunWizard:
         icon_path = get_asset_path("vaani-icon.png")
         if icon_path.exists():
             try:
-                pil_img = Image.open(icon_path).resize((40, 40), Image.Resampling.LANCZOS)
+                logo_sz = scale_px(self.root, 38)
+                pil_img = Image.open(icon_path).resize((logo_sz, logo_sz), Image.Resampling.LANCZOS)
                 self._logo_img = ImageTk.PhotoImage(pil_img, master=self.root)
                 lbl_icon = tk.Label(self.header_frame, image=self._logo_img, bg=BG_DARK)
                 lbl_icon.pack(side="left", padx=(0, 12))
@@ -144,26 +148,40 @@ class FirstRunWizard:
         lbl_sub.pack(anchor="w")
 
         # Step Progress Pills
-        self.step_bar = tk.Frame(self.root, bg=BG_CARD, padx=24, pady=8)
+        self.step_bar = tk.Frame(self.root, bg=BG_CARD, padx=20, pady=8)
         self.step_bar.pack(side="top", fill="x")
 
         self.step_labels = []
         steps = ["1. Welcome", "2. Connection", "3. Pairing", "4. Complete"]
         for idx, text in enumerate(steps):
-            lbl = tk.Label(self.step_bar, text=text, font=("Segoe UI", 9, "bold"), fg=TEXT_DARK, bg=BG_CARD, padx=8)
+            lbl = tk.Label(self.step_bar, text=text, font=("Segoe UI", 9, "bold"), fg=TEXT_DARK, bg=BG_CARD, padx=6)
             lbl.pack(side="left")
             self.step_labels.append(lbl)
             if idx < len(steps) - 1:
                 arrow = tk.Label(self.step_bar, text="→", font=("Segoe UI", 9), fg=TEXT_DARK, bg=BG_CARD)
                 arrow.pack(side="left")
 
-        # Separator
+        # Top Separator
         sep = tk.Frame(self.root, bg=BORDER_COLOR, height=1)
         sep.pack(side="top", fill="x")
 
-        # Dynamic Content Container
-        self.step_container = tk.Frame(self.root, bg=BG_DARK, padx=28, pady=20)
-        self.step_container.pack(side="top", fill="both", expand=True)
+        # Pinned Bottom Action Footer — MUST be packed BEFORE the scrollable step body
+        # so Next / Sign In / Submit / Back buttons can NEVER be pushed off-screen at any DPI.
+        self.footer_outer = tk.Frame(self.root, bg=BG_CARD)
+        self.footer_outer.pack(side="bottom", fill="x")
+
+        tk.Frame(self.footer_outer, bg=BORDER_COLOR, height=1).pack(side="top", fill="x")
+        self.footer_bar = tk.Frame(self.footer_outer, bg=BG_CARD, padx=24, pady=12)
+        self.footer_bar.pack(side="top", fill="x")
+
+        # Scrollable Dynamic Content Container (middle area between header and pinned footer)
+        self._step_scroll_wrap, self._step_canvas, self.step_container = make_scrollable_frame(
+            self.root,
+            bg=BG_DARK,
+            pad_x=24,
+            pad_y=16,
+        )
+        self._step_scroll_wrap.pack(side="top", fill="both", expand=True)
 
     def _update_step_bar(self, step_num: int) -> None:
         """Updates color highlights on the step progress bar."""
@@ -183,6 +201,12 @@ class FirstRunWizard:
 
         for child in self.step_container.winfo_children():
             child.destroy()
+        for child in self.footer_bar.winfo_children():
+            child.destroy()
+        try:
+            self._step_canvas.yview_moveto(0.0)
+        except Exception:
+            pass
 
         if step_num == 1:
             self._render_step1_welcome()
@@ -193,30 +217,40 @@ class FirstRunWizard:
         elif step_num == 4:
             self._render_step4_complete()
 
+        try:
+            self.root.update_idletasks()
+            bbox = self._step_canvas.bbox("all")
+            if bbox:
+                self._step_canvas.configure(scrollregion=bbox)
+        except Exception:
+            pass
+
     # --------------------------------------------------------------------------
     # STEP 1: WELCOME & PRIVACY
     # --------------------------------------------------------------------------
     def _render_step1_welcome(self) -> None:
-        lbl_head = tk.Label(self.step_container, text="Welcome to Vaani Tracker", font=("Segoe UI", 16, "bold"), fg=TEXT_MAIN, bg=BG_DARK)
+        lbl_head = tk.Label(self.step_container, text="Welcome to Vaani Tracker", font=("Segoe UI", 15, "bold"), fg=TEXT_MAIN, bg=BG_DARK)
         lbl_head.pack(anchor="w", pady=(0, 6))
 
         lbl_desc = tk.Label(
             self.step_container,
-            text="This wizard will pair your workstation with your Vaani Telecalling CRM profile.\n"
+            text="This wizard will pair your workstation with your Vaani Telecalling CRM profile. "
                  "Vaani Tracker ensures accurate shift hour records and attendance without intrusive monitoring.",
             font=("Segoe UI", 9),
             fg=TEXT_MUTED,
             bg=BG_DARK,
             justify="left",
+            anchor="w",
+            wraplength=560,
         )
-        lbl_desc.pack(anchor="w", pady=(0, 16))
+        lbl_desc.pack(fill="x", anchor="w", pady=(0, 14))
 
         # Privacy Assurance Box
-        card = tk.Frame(self.step_container, bg=BG_CARD, padx=16, pady=14, highlightbackground=BORDER_COLOR, highlightthickness=1)
-        card.pack(fill="x", pady=(0, 20))
+        card = tk.Frame(self.step_container, bg=BG_CARD, padx=16, pady=12, highlightbackground=BORDER_COLOR, highlightthickness=1)
+        card.pack(fill="x", pady=(0, 8))
 
-        lbl_card_title = tk.Label(card, text="🛡️ Our Employee Privacy Commitment", font=("Segoe UI", 10, "bold"), fg=COLOR_SUCCESS, bg=BG_CARD)
-        lbl_card_title.pack(anchor="w", pady=(0, 8))
+        lbl_card_title = tk.Label(card, text="🛡️ Our Employee Privacy Commitment", font=("Segoe UI", 10, "bold"), fg=COLOR_SUCCESS, bg=BG_CARD, anchor="w")
+        lbl_card_title.pack(fill="x", anchor="w", pady=(0, 6))
 
         points = [
             "✔ Tracks keyboard and mouse presence seconds to record active shift time.",
@@ -227,17 +261,28 @@ class FirstRunWizard:
             "✖ NEVER tracks browser URLs, webpage history, or document contents.",
             "✖ NEVER touches your webcam, microphone, or personal files.",
         ]
+        point_labels = []
         for p in points:
             col = COLOR_SUCCESS if p.startswith("✔") else COLOR_DANGER
-            lbl_p = tk.Label(card, text=p, font=("Segoe UI", 8), fg=col if p.startswith("✖") else TEXT_MAIN, bg=BG_CARD)
-            lbl_p.pack(anchor="w", pady=2)
+            lbl_p = tk.Label(
+                card,
+                text=p,
+                font=("Segoe UI", 9),
+                fg=col if p.startswith("✖") else TEXT_MAIN,
+                bg=BG_CARD,
+                justify="left",
+                anchor="w",
+                wraplength=520,
+            )
+            lbl_p.pack(fill="x", anchor="w", pady=2)
+            point_labels.append(lbl_p)
 
-        # Bottom Button Bar
-        btn_bar = tk.Frame(self.step_container, bg=BG_DARK)
-        btn_bar.pack(side="bottom", fill="x", pady=(16, 0))
+        bind_dynamic_wraplength(self.step_container, [lbl_desc], pad=56)
+        bind_dynamic_wraplength(card, point_labels, pad=40)
 
-        btn_next = tk.Button(
-            btn_bar,
+        # Pinned Bottom Footer Action Button
+        self.btn_welcome_next = tk.Button(
+            self.footer_bar,
             text="Get Started →",
             font=("Segoe UI", 10, "bold"),
             bg=ACCENT,
@@ -245,12 +290,12 @@ class FirstRunWizard:
             activebackground=ACCENT_HOVER,
             activeforeground="#ffffff",
             relief="flat",
-            padx=20,
+            padx=22,
             pady=8,
             cursor="hand2",
             command=self._on_welcome_next,
         )
-        btn_next.pack(side="right")
+        self.btn_welcome_next.pack(side="right")
 
     def _on_welcome_next(self) -> None:
         """Advances to Sign In directly on frozen production builds (locking vaaniapp.co.in), or Step 2 in dev mode."""
@@ -328,19 +373,18 @@ class FirstRunWizard:
         self.lbl_conn_status = tk.Label(test_f, text="", font=("Segoe UI", 9), bg=BG_CARD)
         self.lbl_conn_status.pack(side="left", padx=12)
 
-        # Bottom Button Bar
-        btn_bar = tk.Frame(self.step_container, bg=BG_DARK)
-        btn_bar.pack(side="bottom", fill="x", pady=(16, 0))
-
+        # Pinned Bottom Button Bar
         btn_back = tk.Button(
-            btn_bar,
+            self.footer_bar,
             text="← Back",
             font=("Segoe UI", 9),
-            bg=BG_CARD,
+            bg=BG_DARK,
             fg=TEXT_MAIN,
             activebackground=BG_CARD_HOVER,
             activeforeground=TEXT_MAIN,
             relief="flat",
+            highlightbackground=BORDER_COLOR,
+            highlightthickness=1,
             padx=16,
             pady=8,
             cursor="hand2",
@@ -349,7 +393,7 @@ class FirstRunWizard:
         btn_back.pack(side="left")
 
         btn_next = tk.Button(
-            btn_bar,
+            self.footer_bar,
             text="Next: Device Pairing →",
             font=("Segoe UI", 10, "bold"),
             bg=ACCENT,
@@ -411,14 +455,17 @@ class FirstRunWizard:
 
         lbl_desc = tk.Label(
             self.step_container,
-            text="Choose your preferred authentication method to bind this workstation\n"
+            text="Choose your preferred authentication method to bind this workstation "
                  "to your Vaani Telecalling CRM employee account.",
             font=("Segoe UI", 9),
             fg=TEXT_MUTED,
             bg=BG_DARK,
             justify="left",
+            anchor="w",
+            wraplength=560,
         )
-        lbl_desc.pack(anchor="w", pady=(0, 12))
+        lbl_desc.pack(fill="x", anchor="w", pady=(0, 12))
+        bind_dynamic_wraplength(self.step_container, [lbl_desc], pad=56)
 
         # Main Card
         card = tk.Frame(self.step_container, bg=BG_CARD, padx=20, pady=16, highlightbackground=BORDER_COLOR, highlightthickness=1)
@@ -548,34 +595,35 @@ class FirstRunWizard:
         self.lbl_creds_hint.pack(anchor="w")
 
         # Error label (shared in card)
-        self.lbl_pair_error = tk.Label(card, text="", font=("Segoe UI", 9, "bold"), fg=COLOR_DANGER, bg=BG_CARD, wraplength=540, justify="left")
-        self.lbl_pair_error.pack(anchor="w", pady=(6, 0))
+        self.lbl_pair_error = tk.Label(card, text="", font=("Segoe UI", 9, "bold"), fg=COLOR_DANGER, bg=BG_CARD, wraplength=540, justify="left", anchor="w")
+        self.lbl_pair_error.pack(fill="x", anchor="w", pady=(6, 0))
+        bind_dynamic_wraplength(card, [lbl_hint, self.lbl_creds_hint, self.lbl_pair_error], pad=44)
 
-        # Bottom Button Bar
-        self.btn_bar3 = tk.Frame(self.step_container, bg=BG_DARK)
-        self.btn_bar3.pack(side="bottom", fill="x", pady=(12, 0))
+        # Pinned Bottom Button Bar (alias btn_bar3 -> footer_bar for backwards compatibility)
+        self.btn_bar3 = self.footer_bar
 
         back_target = 1 if getattr(sys, "frozen", False) else 2
-        btn_back = tk.Button(
-            self.btn_bar3,
-            text="← Back",
-            font=("Segoe UI", 9),
-            bg=BG_CARD,
-            fg=TEXT_MAIN,
-            activebackground=BG_CARD_HOVER,
-            activeforeground=TEXT_MAIN,
-            relief="flat",
-            highlightbackground=BORDER_COLOR,
-            highlightthickness=1,
-            padx=16,
-            pady=8,
-            cursor="hand2",
-            command=lambda: self.show_step(back_target),
-        )
-        btn_back.pack(side="left")
+        if not self._start_at_login:
+            btn_back = tk.Button(
+                self.footer_bar,
+                text="← Back",
+                font=("Segoe UI", 9),
+                bg=BG_DARK,
+                fg=TEXT_MAIN,
+                activebackground=BG_CARD_HOVER,
+                activeforeground=TEXT_MAIN,
+                relief="flat",
+                highlightbackground=BORDER_COLOR,
+                highlightthickness=1,
+                padx=16,
+                pady=8,
+                cursor="hand2",
+                command=lambda: self.show_step(back_target),
+            )
+            btn_back.pack(side="left")
 
         self.btn_pair = tk.Button(
-            self.btn_bar3,
+            self.footer_bar,
             text="Pair Workstation 🔗",
             font=("Segoe UI", 10, "bold"),
             bg=COLOR_SUCCESS,
@@ -783,12 +831,9 @@ class FirstRunWizard:
                     selectcolor=BG_CARD,
                 ).pack(anchor="w", pady=(0, 8))
 
-        # Bottom Button Bar
-        btn_bar = tk.Frame(self.step_container, bg=BG_DARK)
-        btn_bar.pack(side="bottom", fill="x", pady=(12, 0))
-
+        # Pinned Bottom Button Bar
         btn_finish = tk.Button(
-            btn_bar,
+            self.footer_bar,
             text="Launch Vaani Tracker 🚀",
             font=("Segoe UI", 11, "bold"),
             bg=ACCENT,
@@ -797,7 +842,7 @@ class FirstRunWizard:
             activeforeground="#ffffff",
             relief="flat",
             padx=24,
-            pady=10,
+            pady=9,
             cursor="hand2",
             command=self._on_finish_click,
         )

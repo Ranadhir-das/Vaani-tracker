@@ -44,7 +44,7 @@ class SyncStatus(str, Enum):
 
 
 # Application release metadata
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.3.1"
 
 # Operational defaults
 DEFAULT_IDLE_THRESHOLD_SECONDS = 60

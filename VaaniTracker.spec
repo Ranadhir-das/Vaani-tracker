@@ -47,10 +47,12 @@ a = Analysis(
         # UI & System Tray
         "vaani_tracker.ui",
         "vaani_tracker.ui.dashboard",
+        "vaani_tracker.ui.dpi",
         "vaani_tracker.ui.first_run",
         "vaani_tracker.ui.icons",
         "vaani_tracker.ui.summary",
         "vaani_tracker.ui.tray",
+        "vaani_tracker.ui.work_report_panel",
         # 3rd-Party & Standard Libraries
         "pystray",
         "pystray._win32",

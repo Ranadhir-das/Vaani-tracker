@@ -21,6 +21,12 @@ from ..core.syncer import BackgroundSyncer
 from ..models import ShiftInfo
 from ..storage.queue import ActivityQueue
 from ..client.auth import DeviceAuthManager
+from .dpi import (
+    bind_dynamic_wraplength,
+    fit_and_center_window,
+    make_scrollable_frame,
+    scale_px,
+)
 from .icons import get_asset_path, STATE_COLORS
 from .work_report_panel import WorkReportPanel, open_early_end_request_dialog
 from ..core.work_report import extract_api_error_message
@@ -851,6 +857,15 @@ class VaaniDashboard:
         self._setup_window()
         self._setup_styles()
         self._create_layout()
+        fit_and_center_window(
+            self.root,
+            base_w=1080,
+            base_h=700,
+            min_w=800,
+            min_h=540,
+            resizable=True,
+            max_screen_ratio=0.92,
+        )
 
         # Start periodic UI refresh timer (2.0s)
         try:
@@ -894,10 +909,8 @@ class VaaniDashboard:
         self._update_header_data()
 
     def _setup_window(self) -> None:
-        """Configures root window geometry, title, icons, and close interception."""
+        """Configures root window title, icons, and close interception."""
         self.root.title("Vaani Desktop Tracker")
-        self.root.geometry("960x640")
-        self.root.minsize(820, 560)
         self.root.configure(bg=self.theme["bg_app"])
 
         # Set taskbar/window icon
@@ -926,7 +939,7 @@ class VaaniDashboard:
             background=t["bg_card"],
             foreground=t["text_main"],
             fieldbackground=t["bg_card"],
-            rowheight=32,
+            rowheight=scale_px(self.root, 32),
             borderwidth=0,
             font=("Segoe UI", 9),
         )
@@ -978,12 +991,12 @@ class VaaniDashboard:
         """Constructs header, sleek sidebar, and dynamic content pane."""
         t = self.theme
 
-        # Top Header Bar
-        self.header_frame = tk.Frame(self.root, bg=t["bg_header"], height=62)
+        # Top Header Bar (auto-height so pills/buttons never clip at 150%-200% DPI)
+        self.header_frame = tk.Frame(self.root, bg=t["bg_header"])
         self.header_frame.pack(side="top", fill="x")
 
         header_inner = tk.Frame(self.header_frame, bg=t["bg_header"])
-        header_inner.pack(fill="x", padx=18, pady=12)
+        header_inner.pack(fill="x", padx=16, pady=10)
         self._header_inner = header_inner
 
         self._build_header()
@@ -996,8 +1009,8 @@ class VaaniDashboard:
         self.body_frame = tk.Frame(self.root, bg=t["bg_app"])
         self.body_frame.pack(side="top", fill="both", expand=True)
 
-        # Left Sidebar (Nav)
-        self.sidebar_frame = tk.Frame(self.body_frame, bg=t["bg_sidebar"], width=196)
+        # Left Sidebar (Nav) — width scaled by display DPI
+        self.sidebar_frame = tk.Frame(self.body_frame, bg=t["bg_sidebar"], width=scale_px(self.root, 196))
         self.sidebar_frame.pack(side="left", fill="y")
         self.sidebar_frame.pack_propagate(False)
 
@@ -1008,8 +1021,9 @@ class VaaniDashboard:
         v_sep.pack(side="left", fill="y")
 
         # Right Content View Area
-        self.content_container = tk.Frame(self.body_frame, bg=t["bg_app"])
-        self.content_container.pack(side="right", fill="both", expand=True, padx=24, pady=20)
+        self._content_outer = tk.Frame(self.body_frame, bg=t["bg_app"])
+        self._content_outer.pack(side="right", fill="both", expand=True, padx=20, pady=16)
+        self.content_container = self._content_outer
 
         # Show initial tab
         self.show_view(initial_tab)
@@ -1166,8 +1180,33 @@ class VaaniDashboard:
         self.btn_header_logout.pack(side="left")
 
     def _build_sidebar(self) -> None:
-        """Constructs sleek left navigation bar with only the 4 essential views."""
+        """Constructs sleek left navigation bar with pinned footer and essential views."""
         t = self.theme
+
+        # Pinned footer packed FIRST so it never gets clipped on high-DPI / compact screens
+        footer = tk.Frame(self.sidebar_frame, bg=t["bg_sidebar"], padx=14, pady=12)
+        footer.pack(side="bottom", fill="x")
+
+        tk.Frame(footer, bg=t["border"], height=1).pack(fill="x", pady=(0, 8))
+
+        tk.Label(
+            footer,
+            text=f"Vaani Tracker v{APP_VERSION}",
+            font=("Segoe UI", 8, "bold"),
+            fg=t["text_muted"],
+            bg=t["bg_sidebar"],
+        ).pack(anchor="w")
+
+        btn_web = tk.Label(
+            footer,
+            text="vaaniapp.co.in ↗",
+            font=("Segoe UI", 8),
+            fg=t["accent_text"],
+            bg=t["bg_sidebar"],
+            cursor="hand2",
+        )
+        btn_web.pack(anchor="w", pady=(2, 0))
+        btn_web.bind("<Button-1>", lambda _e: self._on_visit_website())
 
         tk.Label(
             self.sidebar_frame,
@@ -1229,31 +1268,6 @@ class VaaniDashboard:
             self.nav_buttons[tab_id] = btn
             self._nav_indicators[tab_id] = indicator
 
-        # Compact footer at bottom of sidebar
-        footer = tk.Frame(self.sidebar_frame, bg=t["bg_sidebar"], padx=14, pady=14)
-        footer.pack(side="bottom", fill="x")
-
-        tk.Frame(footer, bg=t["border"], height=1).pack(fill="x", pady=(0, 10))
-
-        tk.Label(
-            footer,
-            text=f"Vaani Tracker v{APP_VERSION}",
-            font=("Segoe UI", 8, "bold"),
-            fg=t["text_muted"],
-            bg=t["bg_sidebar"],
-        ).pack(anchor="w")
-
-        btn_web = tk.Label(
-            footer,
-            text="vaaniapp.co.in ↗",
-            font=("Segoe UI", 8),
-            fg=t["accent_text"],
-            bg=t["bg_sidebar"],
-            cursor="hand2",
-        )
-        btn_web.pack(anchor="w", pady=(2, 0))
-        btn_web.bind("<Button-1>", lambda _e: self._on_visit_website())
-
     def show_view(self, tab_id: str) -> None:
         """Switches active navigation tab and displays the selected view."""
         t = self.theme
@@ -1300,9 +1314,19 @@ class VaaniDashboard:
                 if ind:
                     ind.configure(bg=t["bg_sidebar"])
 
-        # Clear content container
-        for child in self.content_container.winfo_children():
+        # Clear content area completely before rendering selected view
+        outer = getattr(self, "_content_outer", self.content_container)
+        for child in outer.winfo_children():
             child.destroy()
+
+        # Overview, Account, and Settings use a DPI-safe scrollable viewport so bottom
+        # buttons/cards are never clipped on 125%-200% scaled laptop displays.
+        if tab_id in ("overview", "account", "settings"):
+            scroll_wrap, _canvas, scroll_inner = make_scrollable_frame(outer, bg=t["bg_app"], pad_x=2, pad_y=2)
+            scroll_wrap.pack(fill="both", expand=True)
+            self.content_container = scroll_inner
+        else:
+            self.content_container = outer
 
         # Render selected view
         if tab_id == "overview":
@@ -1480,14 +1504,18 @@ class VaaniDashboard:
         )
         banner.pack(fill="x")
 
-        tk.Label(
+        lbl_priv = tk.Label(
             banner,
             text="Privacy Protected · Records only active/idle duration and foreground app names (.exe). No screenshots, keystrokes, or URLs.",
             font=("Segoe UI", 8),
             fg=t["text_muted"],
             bg=t["bg_subtle"],
             anchor="w",
-        ).pack(fill="x")
+            justify="left",
+            wraplength=600,
+        )
+        lbl_priv.pack(fill="x")
+        bind_dynamic_wraplength(banner, [lbl_priv], pad=28)
 
     def _prefetch_shift_metadata_async(self) -> None:
         """Fetches shift categories and break reasons off the Tk main thread so startup never freezes."""
@@ -1573,16 +1601,18 @@ class VaaniDashboard:
             anchor="w",
         ).pack(anchor="w")
 
-        tk.Label(
+        lbl_ac_msg = tk.Label(
             text_col,
             text=msg,
             font=("Segoe UI", 8),
             fg=t["text_main"],
             bg=t["warning_bg"],
             anchor="w",
-            wraplength=560,
+            wraplength=520,
             justify="left",
-        ).pack(anchor="w", pady=(2, 0))
+        )
+        lbl_ac_msg.pack(fill="x", anchor="w", pady=(2, 0))
+        bind_dynamic_wraplength(text_col, [lbl_ac_msg], pad=16)
 
         def _dismiss():
             self._dismissed_auto_closed_id = auto_closed_id
@@ -1936,14 +1966,19 @@ class VaaniDashboard:
 
         dlg = tk.Toplevel(self.root)
         dlg.title(f"Break Note Required — {break_name}")
-        dlg.geometry("440x230")
-        dlg.resizable(False, False)
         dlg.configure(bg=t["bg_card"])
         dlg.transient(self.root)
         dlg.grab_set()
 
+        # Pinned footer packed FIRST so Start Break / Cancel buttons can never clip at high DPI
+        footer_wrap = tk.Frame(dlg, bg=t["bg_card"])
+        footer_wrap.pack(side="bottom", fill="x")
+        tk.Frame(footer_wrap, bg=t["border"], height=1).pack(side="top", fill="x")
+        btn_row = tk.Frame(footer_wrap, bg=t["bg_card"], padx=20, pady=12)
+        btn_row.pack(side="top", fill="x")
+
         container = tk.Frame(dlg, bg=t["bg_card"], padx=20, pady=16)
-        container.pack(fill="both", expand=True)
+        container.pack(side="top", fill="both", expand=True)
 
         tk.Label(
             container,
@@ -1953,13 +1988,17 @@ class VaaniDashboard:
             bg=t["bg_card"],
         ).pack(anchor="w", pady=(0, 6))
 
-        tk.Label(
+        lbl_prompt = tk.Label(
             container,
             text="Please enter a short note for this break reason (1–255 characters):",
             font=("Segoe UI", 9),
             fg=t["text_muted"],
             bg=t["bg_card"],
-        ).pack(anchor="w", pady=(0, 8))
+            justify="left",
+            anchor="w",
+            wraplength=400,
+        )
+        lbl_prompt.pack(fill="x", anchor="w", pady=(0, 8))
 
         note_var = tk.StringVar(master=dlg, value="")
         entry = tk.Entry(
@@ -1982,11 +2021,12 @@ class VaaniDashboard:
             font=("Segoe UI", 8, "bold"),
             fg=t["danger"],
             bg=t["bg_card"],
+            justify="left",
+            anchor="w",
+            wraplength=400,
         )
-        lbl_err.pack(anchor="w", pady=(0, 8))
-
-        btn_row = tk.Frame(container, bg=t["bg_card"])
-        btn_row.pack(fill="x", side="bottom")
+        lbl_err.pack(fill="x", anchor="w", pady=(0, 8))
+        bind_dynamic_wraplength(container, [lbl_prompt, lbl_err], pad=40)
 
         def _on_cancel(*_args):
             result["note"] = None
@@ -2043,6 +2083,7 @@ class VaaniDashboard:
         dlg.bind("<Return>", _on_submit)
         dlg.bind("<Escape>", _on_cancel)
 
+        fit_and_center_window(dlg, base_w=460, base_h=250, min_w=380, min_h=220, resizable=True, parent=self.root)
         self.root.wait_window(dlg)
         return result["note"]
 

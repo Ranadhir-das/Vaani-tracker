@@ -302,6 +302,84 @@ class TestV13MidnightAndLogoutParity(unittest.TestCase):
             except Exception:
                 pass
 
+    def test_high_dpi_wizard_and_modal_dialogs_never_clip_action_buttons(self):
+        """Regression test for Windows 11 150%/175% DPI scaling where fixed-size windows clipped Next/Submit buttons."""
+        from vaani_tracker.ui.dpi import get_dpi_scale
+        from vaani_tracker.ui.work_report_panel import open_early_end_request_dialog
+
+        # 1. Verify FirstRunWizard pins its action footer on ALL 4 steps even at 150% DPI scaling
+        wiz_root = tk.Tk()
+        wiz_root.withdraw()
+        try:
+            # Simulate 150% Windows DPI (144 DPI = 2.0 px/pt in Tk)
+            wiz_root.tk.call("tk", "scaling", 2.0)
+            self.assertGreaterEqual(get_dpi_scale(wiz_root), 1.45)
+
+            wiz = FirstRunWizard(
+                config=self.config,
+                auth_manager=self.auth,
+                api_client=self.mock_api,
+                root=wiz_root,
+            )
+            wiz_root.update_idletasks()
+            # Window must be resizable (never trapped at fixed small geometry)
+            self.assertEqual(wiz_root.resizable(), (True, True))
+
+            for step_num in (1, 2, 3, 4):
+                wiz.show_step(step_num)
+                wiz_root.update_idletasks()
+                footer_children = wiz.footer_bar.winfo_children()
+                self.assertGreaterEqual(len(footer_children), 1, f"Step {step_num} must have action button(s) in pinned footer")
+                # Pinned footer must have positive requested height and remain inside window bounds
+                self.assertGreater(wiz.footer_outer.winfo_reqheight(), 30)
+                win_h = wiz_root.winfo_height()
+                if win_h > 50:
+                    footer_bottom = wiz.footer_outer.winfo_y() + wiz.footer_outer.winfo_height()
+                    self.assertLessEqual(footer_bottom, win_h + 2, f"Step {step_num} footer clipped past window bottom")
+        finally:
+            try:
+                wiz_root.destroy()
+            except Exception:
+                pass
+
+        # 2. Verify Early Shift End dialog pins Submit Request button and stays resizable at 150% DPI
+        dash_root = tk.Tk()
+        dash_root.withdraw()
+        try:
+            dash_root.tk.call("tk", "scaling", 2.0)
+            self.mock_api.fetch_shift_meta.return_value = (False, [], [], {"error": "OFFLINE"})
+            dash = VaaniDashboard(
+                config=self.config,
+                state_machine=self.sm,
+                syncer=self.syncer,
+                queue=self.queue,
+                auth_manager=self.auth,
+                root=dash_root,
+            )
+            open_early_end_request_dialog(dash, "You need 2h 15m more net work before ending shift.", session_id=99)
+            dash_root.update_idletasks()
+            toplevels = [w for w in dash_root.winfo_children() if isinstance(w, tk.Toplevel)]
+            self.assertEqual(len(toplevels), 1)
+            dlg = toplevels[0]
+            self.assertEqual(dlg.resizable(), (True, True))
+            # Confirm Submit Request button exists inside dialog
+            all_btns = []
+            def _collect_buttons(widget):
+                if isinstance(widget, tk.Button):
+                    all_btns.append(widget.cget("text"))
+                for c in widget.winfo_children():
+                    _collect_buttons(c)
+            _collect_buttons(dlg)
+            self.assertIn("Submit Request", all_btns)
+            self.assertIn("Cancel", all_btns)
+            dlg.destroy()
+            dash._destroy_on_main_thread()
+        finally:
+            try:
+                dash_root.destroy()
+            except Exception:
+                pass
+
 
 if __name__ == "__main__":
     unittest.main()
